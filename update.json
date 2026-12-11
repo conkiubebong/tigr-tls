@@ -37,8 +37,7 @@
     }
   },
   "imports": [
-    "tls",
-    "tls_net"
+    "tls"
   ],
   "verified_targets": [
     "windows-x64"
