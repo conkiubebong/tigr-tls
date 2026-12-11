@@ -1,11 +1,30 @@
 {
   "name": "tigr-tls",
   "description": "TLS 1.3: sans-IO client and server handshake, record layer and certificate verification.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr-tls/releases/download/v0.1.0/tigr-tls-v0.1.0.zip",
+      "sha256": "9505a5964a4fc9b70e1ed46c113cf04e1ff45808b2e1e6bf795d7f18f6d44187",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-aead": "v0.1.0",
+        "tigr-x25519": "v0.1.0",
+        "tigr-p256": "v0.1.0",
+        "tigr-ed25519": "v0.1.7",
+        "tigr-hmac": "v0.1.0",
+        "tigr-sha256": "v0.2.1",
+        "tigr-x509": "v0.1.0",
+        "tigr-asn1": "v0.1.0",
+        "tigr-net": "v0.1.1"
+      }
+    }
+  },
   "imports": [
     "tls",
     "tls_net"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
