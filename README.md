@@ -6,13 +6,25 @@ Imports: `tls` (the engine) and `tls_net` (sockets). The engine has no socket, n
 
 ## Install
 
+`daomai install` installs one module; install what `tigr-tls` is built on first, in this order:
+
 ```sh
+daomai install tigr-bytesutil-0.1.5
+daomai install tigr-sha256
+daomai install tigr-hmac
+daomai install tigr-aead
+daomai install tigr-x25519
+daomai install tigr-p256
+daomai install tigr-ed25519
+daomai install tigr-asn1
+daomai install tigr-x509
+daomai install tigr-net        # only for tls_net
 daomai install tigr-tls
 ```
 
-This also needs the released modules it is built on: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr-x509` (with `tigr-asn1`, `tigr-bytesutil`) and, for `tls_net`, `tigr-net`. Build natively (`daomai build --release`): under `daomai run` the cryptography is far too slow.
+Build natively (`daomai build --release`): under `daomai run` the cryptography is far too slow.
 
-Targets: **windows-x64 verified.** linux-x64 passes every test (unit tests, the Go and rustls interop matrix) when `tigr-ed25519` is patched as described under [Limits](#limits); the released `tigr-ed25519` 0.1.7 does not build for Linux, so the module is not listed as verified there until that is fixed.
+Targets: **windows-x64 verified.** linux-x64 passes every test (unit tests and the Go and rustls interop matrix) when `tigr-ed25519` is patched as described under [Limits](#limits); the released `tigr-ed25519` 0.1.7 does not build for Linux, so the module is not listed as verified there until that is fixed.
 
 ## Use
 
@@ -113,7 +125,7 @@ The first run installs the released dependencies into `work/env` (`daomai instal
 | --- | --- | --- |
 | `tests/test_rfc8448.tg` | RFC 8448 sections 3 (simple 1-RTT), 5 (HelloRetryRequest) and 7 (compatibility mode): the client and the server each produce every record of the trace byte for byte (ClientHello, ServerHello or HelloRetryRequest, the encrypted flight, Finished, NewSessionTicket, application data, alerts) and derive the same handshake, application and resumption secrets; section 4's PSK binder and early secret | 78 checks |
 | `tests/test_handshake.tg` | In-process handshakes over Go-made certificates: Ed25519 and P-256 leaves, three level chains, P-256 leaf under an Ed25519 root and the reverse, IP literal host; failures (expired, wrong host, untrusted root, wrong root type) with the right alert | 52 checks |
-| `tests/test_protocol.tg` | All suites by all groups with 40 kB of data, no common suite, ALPN match, mismatch and absence, HelloRetryRequest, pinning (leaf, public key, wrong pin), fail closed, insecure mode, SNI certificate selection, resumption (tickets, unknown ticket, expired ticket, resumption through a HelloRetryRequest), KeyUpdate by hand and automatic, close_notify, client authentication (accepted, missing, untrusted), exporter, one byte at a time, and ~20 kinds of hostile input (HTTP to a TLS port, oversized records, flipped ciphertext, replayed record, early application data, unknown content type, TLS 1.2 hello, downgrade sentinel, fatal alert) | 84 checks |
+| `tests/test_protocol.tg` | All suites by all groups with 40 kB of data, no common suite, ALPN match, mismatch and absence, HelloRetryRequest, pinning (leaf, public key, wrong pin), fail closed, insecure mode, SNI certificate selection, resumption (tickets, unknown ticket, expired ticket, resumption through a HelloRetryRequest), KeyUpdate by hand and automatic, close_notify, client authentication (accepted, missing, untrusted), exporter, one byte at a time, and ~20 kinds of hostile input (HTTP to a TLS port, oversized records, flipped ciphertext, replayed record, early application data, unknown content type, TLS 1.2 hello, downgrade sentinel, fatal alert) | 85 checks |
 | `tests/test_fuzz.tg` | Every byte of a ClientHello mutated, every truncation, every byte of a ServerHello mutated, 600 random garbage buffers to both roles, every byte of a certificate mutated through parse and chain verification: no trap, never an accepted handshake | 912 checks |
 | `tests/interop/run_interop.ps1` | Live loopback, Tigr against Go `crypto/tls` (Go 1.27.4) and rustls 0.23.49, both directions, 105 cases per platform: see below | 105 cases |
 

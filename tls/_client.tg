@@ -384,6 +384,8 @@ def _verify_server_chain(c: Conn, x: ClientCtx, chain: list[Certificate]) -> Non
     host: str = ""
     if cfg.check_hostname:
         host = cfg.server_name
+        if host == "":
+            raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no server name to check the certificate against: set server_name or check_hostname = False")
     res = verify_chain_with_roots(chain, cfg.roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
     if not res.ok:
         raise TlsError(res.alert, "certificate verification failed: " + res.error)

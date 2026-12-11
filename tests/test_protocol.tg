@@ -143,6 +143,12 @@ sv = new_server(server_config("server_p256", "server_p256", 73))
 pump(cl, sv)
 c.check("spki pin accepted", cl.is_handshake_complete())
 
+cc = client_config("", "ca_p256", 75)
+cl = new_client(cc)
+sv = new_server(server_config("server_p256", "server_p256", 74))
+pump(cl, sv)
+c.check("empty server_name with a trust store fails closed", cl.has_failed())
+
 # ---- server certificate selection by SNI --------------------------------------------------------
 sc = server_config("wronghost_p256", "wronghost_p256", 74)
 other = server_config("server_ed25519", "server_ed25519", 75)

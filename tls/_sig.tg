@@ -53,9 +53,12 @@ def _p256_from_sec1(der: list[int], start: int, end: int) -> PrivateKey:
     scalar: list[int] = decode_octet_string(sub, k[1])
     if len(scalar) > 32:
         raise _bad_key("not a P-256 private key")
-    while len(scalar) < 32:
-        scalar.insert(0, 0)
-    return p256_key(scalar)
+    padded: list[int] = []
+    while len(padded) + len(scalar) < 32:
+        padded.append(0)
+    for b in scalar:
+        padded.append(b)
+    return p256_key(padded)
 
 def parse_private_key_der(der: list[int], kind_hint: str) -> PrivateKey:
     """PKCS#8 (Ed25519 or P-256) or SEC1 `EC PRIVATE KEY` DER."""
