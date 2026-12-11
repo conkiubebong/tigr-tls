@@ -1,0 +1,518 @@
+"""Client side of the TLS 1.3 handshake (RFC 8446 section 4, client state machine of appendix A.1)."""
+
+from x25519 import x25519_public_key, x25519_shared
+from p256 import public_key as p256_public_key, ecdh as p256_ecdh, is_valid_private_key, parse_public_key
+from x509 import Certificate, parse_certificate, X509Error, parse_ip, OID_EKU_SERVER_AUTH
+from ._wire import TlsError, Reader, put_u8, put_u16, put_u32, put_vec8, put_vec16, put_vec24, ascii_bytes, zeros
+from ._wire import ALERT_UNEXPECTED_MESSAGE, ALERT_ILLEGAL_PARAMETER, ALERT_DECODE_ERROR, ALERT_PROTOCOL_VERSION, ALERT_HANDSHAKE_FAILURE
+from ._wire import ALERT_BAD_CERTIFICATE, ALERT_DECRYPT_ERROR, ALERT_UNSUPPORTED_EXTENSION, ALERT_INTERNAL_ERROR, ALERT_NO_APPLICATION_PROTOCOL
+from ._wire import ALERT_MISSING_EXTENSION, ALERT_CERTIFICATE_UNKNOWN, ALERT_UNKNOWN_CA
+from ._ks import suite_supported, suite_hash, hash_len, hash_bytes, extract, derive_secret, finished_verify_data, verify_data_ok, hkdf_expand_label
+from ._msgs import *
+from ._state import *
+from ._sig import PrivateKey, verify_message, sign_message, cert_key_kind, verify_chain_with_roots, spki_sha256, cert_sha256, KEY_NONE
+from ._sig import KEY_ED25519, KEY_P256
+from ._rand import Entropy
+
+class ClientCtx:
+    def __init__(self, cfg: ClientConfig):
+        self.cfg = cfg
+        self.x25519_priv: list[int] = []
+        self.p256_priv: list[int] = []
+        self.sent_group = 0
+        self.offered_exts: list[int] = []
+        self.sent_sig_algs: list[int] = [SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519]
+        self.has_session = False
+        self.session: Session = Session()
+        self.psk_offered = False
+        self.psk: list[int] = []
+        self.hello_random: list[int] = []
+        self.cookie: list[int] = []
+        self.leaf: Certificate = Certificate()
+        self.chain: list[Certificate] = []
+        self.got_cert_request = False
+        self.cert_req_context: list[int] = []
+        self.cert_req_sig_algs: list[int] = []
+        self.server_authed = False
+
+def _new_p256_priv(c: Conn) -> list[int]:
+    i = 0
+    while i < 64:
+        k: list[int] = c.entropy.take(32)
+        if is_valid_private_key(k):
+            return k
+        i = i + 1
+    raise TlsError(ALERT_INTERNAL_ERROR, "could not generate a P-256 key")
+
+def _key_share_for(c: Conn, x: ClientCtx, group: int) -> list[int]:
+    if group == GROUP_X25519:
+        if len(x.x25519_priv) == 0:
+            x.x25519_priv = c.entropy.take(32)
+        return x25519_public_key(x.x25519_priv)
+    if group == GROUP_SECP256R1:
+        if len(x.p256_priv) == 0:
+            x.p256_priv = _new_p256_priv(c)
+        return p256_public_key(x.p256_priv)
+    raise TlsError(ALERT_INTERNAL_ERROR, "unsupported group")
+
+def _is_ip_literal(name: str) -> bool:
+    return len(parse_ip(name)) > 0
+
+def _usable_session(x: ClientCtx, c: Conn) -> bool:
+    for s in x.cfg.sessions:
+        if not suite_supported(s.suite):
+            continue
+        ok: bool = False
+        for su in x.cfg.suites:
+            if su == s.suite:
+                ok = True
+        if not ok:
+            continue
+        age_ms: int = c.now_ms - s.created_ms
+        if age_ms < 0 or age_ms > s.lifetime * 1000:
+            continue
+        if s.server_name != x.cfg.server_name:
+            continue
+        x.session = s
+        x.has_session = True
+        return True
+    return False
+
+def _build_client_hello(c: Conn, x: ClientCtx, second: bool) -> list[int]:
+    cfg: ClientConfig = x.cfg
+    if not second:
+        x.hello_random = c.entropy.take(32)
+        c.compat_session_id = c.entropy.take(32)
+    body: list[int] = []
+    put_u16(body, 0x0303)
+    body.extend(x.hello_random)
+    put_vec8(body, c.compat_session_id)
+    suites: list[int] = []
+    for su in cfg.suites:
+        put_u16(suites, su)
+    put_vec16(body, suites)
+    put_vec8(body, [0])
+    exts: list[int] = []
+    x.offered_exts = []
+    if cfg.server_name != "" and not _is_ip_literal(cfg.server_name):
+        entry: list[int] = []
+        put_u8(entry, 0)
+        put_vec16(entry, ascii_bytes(cfg.server_name))
+        lst: list[int] = []
+        put_vec16(lst, entry)
+        exts.extend(extension(EXT_SERVER_NAME, lst))
+        x.offered_exts.append(EXT_SERVER_NAME)
+    sv: list[int] = []
+    put_vec8(sv, [3, 4])
+    exts.extend(extension(EXT_SUPPORTED_VERSIONS, sv))
+    x.offered_exts.append(EXT_SUPPORTED_VERSIONS)
+    groups: list[int] = []
+    for g in cfg.groups:
+        put_u16(groups, g)
+    gl: list[int] = []
+    put_vec16(gl, groups)
+    exts.extend(extension(EXT_SUPPORTED_GROUPS, gl))
+    x.offered_exts.append(EXT_SUPPORTED_GROUPS)
+    sa: list[int] = []
+    for s in x.sent_sig_algs:
+        put_u16(sa, s)
+    sal: list[int] = []
+    put_vec16(sal, sa)
+    exts.extend(extension(EXT_SIGNATURE_ALGORITHMS, sal))
+    x.offered_exts.append(EXT_SIGNATURE_ALGORITHMS)
+    group: int = cfg.groups[0]
+    if second:
+        group = x.sent_group
+    x.sent_group = group
+    ks: list[int] = []
+    put_vec16(ks, key_share_entry(group, _key_share_for(c, x, group)))
+    exts.extend(extension(EXT_KEY_SHARE, ks))
+    x.offered_exts.append(EXT_KEY_SHARE)
+    if len(cfg.alpn) > 0:
+        exts.extend(alpn_extension(cfg.alpn))
+        x.offered_exts.append(EXT_ALPN)
+    if second and len(x.cookie) > 0:
+        ck: list[int] = []
+        put_vec16(ck, x.cookie)
+        exts.extend(extension(EXT_COOKIE, ck))
+        x.offered_exts.append(EXT_COOKIE)
+    exts.extend(extension(EXT_PSK_KEY_EXCHANGE_MODES, [1, PSK_DHE_KE]))
+    x.offered_exts.append(EXT_PSK_KEY_EXCHANGE_MODES)
+    if x.psk_offered:
+        sess: Session = x.session
+        hl: int = hash_len(suite_hash(sess.suite))
+        ids: list[int] = []
+        ident: list[int] = []
+        put_vec16(ident, sess.ticket)
+        age: int = (c.now_ms - sess.created_ms + sess.age_add) & 0xFFFFFFFF
+        put_u32(ident, age)
+        put_vec16(ids, ident)
+        binders: list[int] = []
+        put_vec8(binders, zeros(hl))
+        psk_body: list[int] = []
+        put_vec16(psk_body, ident)
+        put_vec16(psk_body, binders)
+        exts.extend(extension(EXT_PRE_SHARED_KEY, psk_body))
+        x.offered_exts.append(EXT_PRE_SHARED_KEY)
+    put_vec16(body, exts)
+    msg: list[int] = handshake_message(HT_CLIENT_HELLO, body)
+    if x.psk_offered:
+        hn: str = suite_hash(x.session.suite)
+        hl2: int = hash_len(hn)
+        total: int = 2 + 1 + hl2
+        partial: list[int] = []
+        partial.extend(c.transcript)
+        partial.extend(msg[0:len(msg) - total])
+        early: list[int] = extract(hn, [], x.session.secret)
+        bkey: list[int] = derive_secret(hn, early, "res binder", hash_bytes(hn, []))
+        binder: list[int] = finished_verify_data(hn, bkey, hash_bytes(hn, partial))
+        i = 0
+        while i < hl2:
+            msg[len(msg) - hl2 + i] = binder[i]
+            i = i + 1
+    return msg
+
+def client_start(c: Conn, x: ClientCtx) -> None:
+    cfg: ClientConfig = x.cfg
+    c.now_ms = cfg.now_ms
+    if len(cfg.suites) == 0:
+        raise TlsError(ALERT_INTERNAL_ERROR, "no cipher suites configured")
+    for su in cfg.suites:
+        if not suite_supported(su):
+            raise TlsError(ALERT_INTERNAL_ERROR, "unsupported cipher suite")
+    if len(cfg.groups) == 0:
+        raise TlsError(ALERT_INTERNAL_ERROR, "no key exchange groups configured")
+    if len(cfg.test_client_hello) > 0:
+        x.x25519_priv = c.entropy.take(32)
+        x.sent_group = GROUP_X25519
+        x.offered_exts = [EXT_SERVER_NAME, EXT_SUPPORTED_VERSIONS, EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS, EXT_KEY_SHARE, EXT_PSK_KEY_EXCHANGE_MODES, 28, 35, 0xff01]
+        raw: list[int] = cfg.test_client_hello
+        c.compat_session_id = parse_client_hello(raw[4:]).session_id
+        c.queue_hs(raw)
+        c.flush_hs(0x0301)
+        c.state = ST_C_WAIT_SH
+        return
+    if len(cfg.sessions) > 0 and _usable_session(x, c):
+        x.psk_offered = True
+    msg: list[int] = _build_client_hello(c, x, False)
+    c.queue_hs(msg)
+    c.flush_hs(0x0301)
+    c.state = ST_C_WAIT_SH
+
+def _group_ok(x: ClientCtx, g: int) -> bool:
+    for q in x.cfg.groups:
+        if q == g:
+            return True
+    return False
+
+def _handle_hrr(c: Conn, x: ClientCtx, sh: ServerHelloMsg, raw: list[int]) -> None:
+    if c.hrr_done:
+        raise TlsError(ALERT_UNEXPECTED_MESSAGE, "second HelloRetryRequest")
+    if sh.version != 0x0304:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "HelloRetryRequest without TLS 1.3")
+    if sh.session_id != c.compat_session_id:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "session id echo mismatch")
+    ok: bool = False
+    for su in x.cfg.suites:
+        if su == sh.suite:
+            ok = True
+    if not ok:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "server chose a cipher suite we did not offer")
+    if sh.compression != 0:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "bad compression method")
+    for e in sh.exts:
+        if e.etype != EXT_SUPPORTED_VERSIONS and e.etype != EXT_KEY_SHARE and e.etype != EXT_COOKIE:
+            raise TlsError(ALERT_UNSUPPORTED_EXTENSION, "unexpected extension in HelloRetryRequest")
+    if not sh.has_key_share and not sh.has_cookie:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "HelloRetryRequest changes nothing")
+    if sh.has_key_share:
+        if sh.group == x.sent_group or not _group_ok(x, sh.group):
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "HelloRetryRequest selects an unusable group")
+        x.sent_group = sh.group
+    if sh.has_cookie:
+        x.cookie = sh.cookie
+    c.hrr_done = True
+    c.set_suite(sh.suite)
+    if x.psk_offered and suite_hash(x.session.suite) != c.hash_name:
+        x.psk_offered = False
+    c.collapse_transcript_for_hrr()
+    c.add_transcript(raw)
+    if len(c.compat_session_id) > 0:
+        c.send_ccs()
+    msg: list[int] = []
+    if len(x.cfg.test_client_hello2) > 0:
+        if sh.group == GROUP_SECP256R1:
+            x.p256_priv = c.entropy.take(32)
+        msg = x.cfg.test_client_hello2
+    else:
+        msg = _build_client_hello(c, x, True)
+    c.queue_hs(msg)
+    c.flush_hs(0x0303)
+
+def _handle_server_hello(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    sh: ServerHelloMsg = parse_server_hello(body)
+    if sh.legacy_version != 0x0303:
+        raise TlsError(ALERT_PROTOCOL_VERSION, "unexpected legacy version in ServerHello")
+    if sh.version != 0x0304:
+        tail: list[int] = sh.random[24:32]
+        if tail == downgrade_tls12_tail() or tail == downgrade_tls11_tail():
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "downgrade attempt detected: server picked a version below TLS 1.3")
+        raise TlsError(ALERT_PROTOCOL_VERSION, "server does not support TLS 1.3")
+    if sh.is_hrr:
+        _handle_hrr(c, x, sh, raw)
+        return
+    if sh.session_id != c.compat_session_id:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "session id echo mismatch")
+    ok: bool = False
+    for su in x.cfg.suites:
+        if su == sh.suite:
+            ok = True
+    if not ok:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "server chose a cipher suite we did not offer")
+    if c.hrr_done and sh.suite != c.suite:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "cipher suite changed after HelloRetryRequest")
+    if sh.compression != 0:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "bad compression method")
+    for e in sh.exts:
+        if e.etype != EXT_SUPPORTED_VERSIONS and e.etype != EXT_KEY_SHARE and e.etype != EXT_PRE_SHARED_KEY:
+            raise TlsError(ALERT_UNSUPPORTED_EXTENSION, "unexpected extension in ServerHello")
+    if not sh.has_key_share:
+        raise TlsError(ALERT_MISSING_EXTENSION, "ServerHello without key_share")
+    if sh.group != x.sent_group:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "server key share group was not offered")
+    c.set_suite(sh.suite)
+    c.add_transcript(raw)
+    use_psk: bool = False
+    if sh.psk_identity >= 0:
+        if not x.psk_offered or sh.psk_identity != 0:
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "server selected a PSK we did not offer")
+        if suite_hash(x.session.suite) != c.hash_name:
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "PSK hash does not match the cipher suite")
+        use_psk = True
+    shared: list[int] = []
+    try:
+        if sh.group == GROUP_X25519:
+            if len(sh.key_exchange) != 32:
+                raise TlsError(ALERT_ILLEGAL_PARAMETER, "bad X25519 key share")
+            shared = x25519_shared(x.x25519_priv, sh.key_exchange)
+        else:
+            if len(sh.key_exchange) != 65:
+                raise TlsError(ALERT_ILLEGAL_PARAMETER, "bad P-256 key share")
+            shared = p256_ecdh(x.p256_priv, sh.key_exchange)
+    except ValueError as e:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "invalid peer key share")
+    c.group = sh.group
+    if use_psk:
+        c.resumed = True
+        c.ks.start_early(x.session.secret)
+    else:
+        c.ks.start_early([])
+    c.ks.to_handshake(shared)
+    th: list[int] = c.th()
+    c.client_hs_secret = derive_secret(c.hash_name, c.ks.handshake_secret, "c hs traffic", th)
+    c.server_hs_secret = derive_secret(c.hash_name, c.ks.handshake_secret, "s hs traffic", th)
+    c.install_read(c.server_hs_secret)
+    c.state = ST_C_WAIT_EE
+
+def _process_encrypted_extensions(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    exts: list[Ext] = parse_encrypted_extensions(body)
+    for e in exts:
+        allowed: bool = e.etype == EXT_SUPPORTED_GROUPS
+        for o in x.offered_exts:
+            if o == e.etype:
+                allowed = True
+        if e.etype == EXT_EARLY_DATA or e.etype == EXT_KEY_SHARE or e.etype == EXT_PRE_SHARED_KEY or e.etype == EXT_SUPPORTED_VERSIONS or e.etype == EXT_COOKIE or e.etype == EXT_SIGNATURE_ALGORITHMS or e.etype == EXT_PSK_KEY_EXCHANGE_MODES:
+            allowed = False
+        if not allowed:
+            raise TlsError(ALERT_UNSUPPORTED_EXTENSION, "unsolicited extension " + str(e.etype) + " in EncryptedExtensions")
+    i: int = find_ext(exts, EXT_ALPN)
+    if i >= 0:
+        d: Reader = Reader(exts[i].data, 0, len(exts[i].data))
+        lr: Reader = d.sub16()
+        d.finish()
+        p: list[int] = lr.vec8()
+        lr.finish()
+        name: str = ""
+        chars: list[str] = []
+        for b in p:
+            chars.append(chr(b))
+        name = "".join(chars)
+        found: bool = False
+        for a in x.cfg.alpn:
+            if a == name:
+                found = True
+        if not found:
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "server selected an ALPN protocol we did not offer")
+        c.alpn_selected = name
+    c.add_transcript(raw)
+    if c.resumed:
+        c.state = ST_C_WAIT_FIN
+    else:
+        c.state = ST_C_WAIT_CERT_CR
+
+def _process_certificate_request(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    req: CertificateRequestMsg = parse_certificate_request(body)
+    x.got_cert_request = True
+    x.cert_req_context = req.context
+    x.cert_req_sig_algs = req.sig_algs
+    c.add_transcript(raw)
+    c.state = ST_C_WAIT_CERT
+
+def _verify_server_chain(c: Conn, x: ClientCtx, chain: list[Certificate]) -> None:
+    cfg: ClientConfig = x.cfg
+    if cfg.insecure_skip_verify:
+        return
+    leaf: Certificate = chain[0]
+    pinned: bool = False
+    has_pins: bool = len(cfg.pinned_certs) > 0 or len(cfg.pinned_spki) > 0
+    if has_pins:
+        lh: list[int] = cert_sha256(leaf)
+        for p in cfg.pinned_certs:
+            if p == lh:
+                pinned = True
+        for cert in chain:
+            sh: list[int] = spki_sha256(cert)
+            for q in cfg.pinned_spki:
+                if q == sh:
+                    pinned = True
+        if not pinned:
+            raise TlsError(ALERT_BAD_CERTIFICATE, "server certificate does not match any pin")
+        if len(cfg.roots) == 0:
+            return
+    if len(cfg.roots) == 0:
+        raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no trust anchors configured: set roots, pins or insecure_skip_verify")
+    host: str = ""
+    if cfg.check_hostname:
+        host = cfg.server_name
+    res = verify_chain_with_roots(chain, cfg.roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
+    if not res.ok:
+        raise TlsError(res.alert, "certificate verification failed: " + res.error)
+
+def _process_certificate(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    m: CertificateMsg = parse_certificate_msg(body)
+    if len(m.context) != 0:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "certificate request context must be empty")
+    if len(m.entries) == 0:
+        raise TlsError(ALERT_BAD_CERTIFICATE, "server sent no certificate")
+    chain: list[Certificate] = []
+    ders: list[list[int]] = []
+    for e in m.entries:
+        try:
+            chain.append(parse_certificate(e.der))
+        except X509Error as xe:
+            raise TlsError(ALERT_BAD_CERTIFICATE, "malformed certificate: " + xe.msg)
+        ders.append(e.der)
+    c.peer_chain = ders
+    _verify_server_chain(c, x, chain)
+    x.leaf = chain[0]
+    x.chain = chain
+    c.add_transcript(raw)
+    c.state = ST_C_WAIT_CV
+
+def _process_certificate_verify(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    m: CertificateVerifyMsg = parse_certificate_verify(body)
+    offered: bool = False
+    for s in x.sent_sig_algs:
+        if s == m.scheme:
+            offered = True
+    if not offered and not x.cfg.insecure_skip_verify:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "server used a signature scheme we did not offer")
+    if not x.cfg.insecure_skip_verify:
+        content: list[int] = certificate_verify_content(True, c.th())
+        if not verify_message(x.leaf, m.scheme, content, m.signature):
+            raise TlsError(ALERT_DECRYPT_ERROR, "invalid CertificateVerify signature")
+    x.server_authed = True
+    c.add_transcript(raw)
+    c.state = ST_C_WAIT_FIN
+
+def _process_finished(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
+    if not verify_data_ok(c.hash_name, c.server_hs_secret, c.th(), body):
+        raise TlsError(ALERT_DECRYPT_ERROR, "invalid server Finished")
+    c.add_transcript(raw)
+    th_server_fin: list[int] = c.th()
+    c.ks.to_master()
+    c.client_app_secret = derive_secret(c.hash_name, c.ks.master_secret, "c ap traffic", th_server_fin)
+    c.server_app_secret = derive_secret(c.hash_name, c.ks.master_secret, "s ap traffic", th_server_fin)
+    c.exporter_master = derive_secret(c.hash_name, c.ks.master_secret, "exp master", th_server_fin)
+    c.install_read(c.server_app_secret)
+    if len(c.compat_session_id) > 0:
+        c.send_ccs()
+    c.install_write(c.client_hs_secret)
+    if x.got_cert_request:
+        sent_cert: bool = False
+        if x.cfg.has_client_cert:
+            key: PrivateKey = x.cfg.client_key
+            usable: bool = False
+            for s in x.cert_req_sig_algs:
+                if s == key.scheme():
+                    usable = True
+            if usable:
+                c.queue_hs(build_certificate(x.cert_req_context, x.cfg.client_chain))
+                content: list[int] = certificate_verify_content(False, c.th())
+                sig: list[int] = sign_message(key, key.scheme(), content)
+                c.queue_hs(build_certificate_verify(key.scheme(), sig))
+                sent_cert = True
+        if not sent_cert:
+            c.queue_hs(build_certificate(x.cert_req_context, []))
+    vd: list[int] = finished_verify_data(c.hash_name, c.client_hs_secret, c.th())
+    c.queue_hs(build_finished(vd))
+    c.flush_hs(0x0303)
+    c.install_write(c.client_app_secret)
+    c.resumption_master = derive_secret(c.hash_name, c.ks.master_secret, "res master", c.th())
+    c.complete()
+
+def client_handshake_message(c: Conn, x: ClientCtx, htype: int, body: list[int], raw: list[int]) -> None:
+    if c.state == ST_C_WAIT_SH:
+        if htype != HT_SERVER_HELLO:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected ServerHello")
+        _handle_server_hello(c, x, body, raw)
+        return
+    if c.state == ST_C_WAIT_EE:
+        if htype != HT_ENCRYPTED_EXTENSIONS:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected EncryptedExtensions")
+        _process_encrypted_extensions(c, x, body, raw)
+        return
+    if c.state == ST_C_WAIT_CERT_CR:
+        if htype == HT_CERTIFICATE_REQUEST:
+            _process_certificate_request(c, x, body, raw)
+            return
+        if htype == HT_CERTIFICATE:
+            _process_certificate(c, x, body, raw)
+            return
+        raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected Certificate")
+    if c.state == ST_C_WAIT_CERT:
+        if htype != HT_CERTIFICATE:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected Certificate")
+        _process_certificate(c, x, body, raw)
+        return
+    if c.state == ST_C_WAIT_CV:
+        if htype != HT_CERTIFICATE_VERIFY:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected CertificateVerify")
+        _process_certificate_verify(c, x, body, raw)
+        return
+    if c.state == ST_C_WAIT_FIN:
+        if htype != HT_FINISHED:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "expected Finished")
+        _process_finished(c, x, body, raw)
+        return
+    raise TlsError(ALERT_UNEXPECTED_MESSAGE, "unexpected handshake message")
+
+def client_post_handshake(c: Conn, x: ClientCtx, htype: int, body: list[int]) -> None:
+    if htype == HT_NEW_SESSION_TICKET:
+        m: NewSessionTicketMsg = parse_new_session_ticket(body)
+        if m.lifetime > 604800:
+            raise TlsError(ALERT_ILLEGAL_PARAMETER, "ticket lifetime above seven days")
+        if m.lifetime == 0:
+            return
+        s: Session = Session()
+        s.suite = c.suite
+        s.secret = hkdf_expand_label(c.hash_name, c.resumption_master, "resumption", m.nonce, hash_len(c.hash_name))
+        s.ticket = m.ticket
+        s.age_add = m.age_add
+        s.lifetime = m.lifetime
+        s.created_ms = c.now_ms
+        s.server_name = x.cfg.server_name
+        s.alpn = c.alpn_selected
+        c.sessions.append(s)
+        return
+    raise TlsError(ALERT_UNEXPECTED_MESSAGE, "unexpected post-handshake message " + str(htype))

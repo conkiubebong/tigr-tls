@@ -1,0 +1,104 @@
+"""Cipher suites and the TLS 1.3 key schedule (RFC 8446 section 7)."""
+
+from hkdf import hkdf_extract, hkdf_expand
+from hmac import Hmac
+from sha2 import new_hasher
+from subtle import ct_eq_bytes
+from ._wire import put_u8, put_u16, put_vec8, ascii_bytes, zeros
+
+TLS_AES_128_GCM_SHA256: int = 0x1301
+TLS_AES_256_GCM_SHA384: int = 0x1302
+TLS_CHACHA20_POLY1305_SHA256: int = 0x1303
+
+def suite_supported(suite: int) -> bool:
+    return suite == 0x1301 or suite == 0x1302 or suite == 0x1303
+
+def suite_hash(suite: int) -> str:
+    if suite == 0x1302:
+        return "sha384"
+    return "sha256"
+
+def suite_aead(suite: int) -> str:
+    if suite == 0x1301:
+        return "aes-128-gcm"
+    if suite == 0x1302:
+        return "aes-256-gcm"
+    return "chacha20-poly1305"
+
+def suite_key_len(suite: int) -> int:
+    if suite == 0x1301:
+        return 16
+    return 32
+
+def suite_name(suite: int) -> str:
+    if suite == 0x1301:
+        return "TLS_AES_128_GCM_SHA256"
+    if suite == 0x1302:
+        return "TLS_AES_256_GCM_SHA384"
+    if suite == 0x1303:
+        return "TLS_CHACHA20_POLY1305_SHA256"
+    return "suite_" + str(suite)
+
+def hash_len(hash_name: str) -> int:
+    if hash_name == "sha384":
+        return 48
+    return 32
+
+def hash_bytes(hash_name: str, data: list[int]) -> list[int]:
+    h = new_hasher(hash_name)
+    h.update(data)
+    return h.finalize()
+
+def hkdf_expand_label(hash_name: str, secret: list[int], label: str, context: list[int], length: int) -> list[int]:
+    info: list[int] = []
+    put_u16(info, length)
+    put_vec8(info, ascii_bytes("tls13 " + label))
+    put_vec8(info, context)
+    return hkdf_expand(hash_name, secret, info, length)
+
+def derive_secret(hash_name: str, secret: list[int], label: str, transcript_hash: list[int]) -> list[int]:
+    return hkdf_expand_label(hash_name, secret, label, transcript_hash, hash_len(hash_name))
+
+def extract(hash_name: str, salt: list[int], ikm: list[int]) -> list[int]:
+    s: list[int] = salt
+    if len(s) == 0:
+        s = zeros(hash_len(hash_name))
+    return hkdf_extract(hash_name, s, ikm)
+
+def finished_verify_data(hash_name: str, base_secret: list[int], transcript_hash: list[int]) -> list[int]:
+    fk: list[int] = hkdf_expand_label(hash_name, base_secret, "finished", [], hash_len(hash_name))
+    return Hmac(hash_name, fk).mac(transcript_hash)
+
+def verify_data_ok(hash_name: str, base_secret: list[int], transcript_hash: list[int], got: list[int]) -> bool:
+    want: list[int] = finished_verify_data(hash_name, base_secret, transcript_hash)
+    return ct_eq_bytes(want, got)
+
+def binder_value(hash_name: str, binder_key: list[int], partial_hash: list[int]) -> list[int]:
+    return finished_verify_data(hash_name, binder_key, partial_hash)
+
+class KeySchedule:
+    """Holds the running secrets of one handshake. `hash_name` is fixed once the suite is known."""
+    def __init__(self, hash_name: str):
+        self.hash_name = hash_name
+        self.early_secret: list[int] = []
+        self.handshake_secret: list[int] = []
+        self.master_secret: list[int] = []
+
+    def start_early(self, psk: list[int]) -> None:
+        ikm: list[int] = psk
+        if len(ikm) == 0:
+            ikm = zeros(hash_len(self.hash_name))
+        self.early_secret = extract(self.hash_name, [], ikm)
+
+    def to_handshake(self, shared: list[int]) -> None:
+        empty: list[int] = hash_bytes(self.hash_name, [])
+        salt: list[int] = derive_secret(self.hash_name, self.early_secret, "derived", empty)
+        ikm: list[int] = shared
+        if len(ikm) == 0:
+            ikm = zeros(hash_len(self.hash_name))
+        self.handshake_secret = extract(self.hash_name, salt, ikm)
+
+    def to_master(self) -> None:
+        empty: list[int] = hash_bytes(self.hash_name, [])
+        salt: list[int] = derive_secret(self.hash_name, self.handshake_secret, "derived", empty)
+        self.master_secret = extract(self.hash_name, salt, zeros(hash_len(self.hash_name)))

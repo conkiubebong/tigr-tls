@@ -1,0 +1,194 @@
+"""Private keys, handshake signatures and certificate chain verification."""
+
+from asn1 import Asn1Error, parse, children, decode_int, decode_oid, decode_octet_string, content, TAG_SEQUENCE, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID
+from pem import decode_all
+from p256 import public_key as p256_public_key, ecdsa_sign, ecdsa_verify, ecdsa_verify_message, sig_to_der, sig_from_der, is_valid_private_key, parse_public_key
+from ed25519_api import derive_public_key_bytes, sign_bytes, verify_bytes
+from sha2 import sha256
+from x509 import Certificate, VerifyOptions, verify_chain, verify_hostname, check_signature_from, fingerprint_sha256
+from x509 import SIG_OK, SIG_BAD, SIG_UNSUPPORTED, OID_KEY_EC, OID_KEY_ED25519, OID_CURVE_P256, OID_SIG_ECDSA_SHA256, OID_SIG_ECDSA_SHA384, OID_SIG_ED25519
+from ._wire import TlsError, ascii_bytes
+from ._wire import ALERT_BAD_CERTIFICATE, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_CERTIFICATE_EXPIRED, ALERT_UNKNOWN_CA, ALERT_ILLEGAL_PARAMETER, ALERT_DECRYPT_ERROR, ALERT_INTERNAL_ERROR, ALERT_CERTIFICATE_UNKNOWN
+from ._msgs import SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519
+
+KEY_NONE: int = 0
+KEY_ED25519: int = 1
+KEY_P256: int = 2
+
+class PrivateKey:
+    """A server (or client) signing key. `kind` is KEY_ED25519 (32 byte seed) or KEY_P256
+    (32 byte big-endian scalar). Treat `secret` as sensitive."""
+    def __init__(self, kind: int, secret: list[int], public: list[int]):
+        self.kind = kind
+        self.secret = secret
+        self.public = public
+
+    def scheme(self) -> int:
+        if self.kind == KEY_ED25519:
+            return SIG_ED25519
+        return SIG_ECDSA_SECP256R1_SHA256
+
+def ed25519_key(seed: list[int]) -> PrivateKey:
+    if len(seed) != 32:
+        raise TlsError(ALERT_INTERNAL_ERROR, "an Ed25519 seed is 32 bytes")
+    return PrivateKey(KEY_ED25519, seed, derive_public_key_bytes(seed))
+
+def p256_key(scalar: list[int]) -> PrivateKey:
+    if not is_valid_private_key(scalar):
+        raise TlsError(ALERT_INTERNAL_ERROR, "invalid P-256 private key")
+    return PrivateKey(KEY_P256, scalar, p256_public_key(scalar))
+
+def _bad_key(msg: str) -> TlsError:
+    return TlsError(ALERT_INTERNAL_ERROR, msg)
+
+def _p256_from_sec1(der: list[int], start: int, end: int) -> PrivateKey:
+    # ECPrivateKey ::= SEQUENCE { version 1, privateKey OCTET STRING, [0] params, [1] publicKey }
+    sub: list[int] = der[start:end]
+    t = parse(sub)
+    if t.tag != TAG_SEQUENCE:
+        raise _bad_key("malformed EC private key")
+    k = children(sub, t)
+    if len(k) < 2 or k[0].tag != TAG_INTEGER or k[1].tag != TAG_OCTET_STRING:
+        raise _bad_key("malformed EC private key")
+    scalar: list[int] = decode_octet_string(sub, k[1])
+    if len(scalar) > 32:
+        raise _bad_key("not a P-256 private key")
+    while len(scalar) < 32:
+        scalar.insert(0, 0)
+    return p256_key(scalar)
+
+def parse_private_key_der(der: list[int], kind_hint: str) -> PrivateKey:
+    """PKCS#8 (Ed25519 or P-256) or SEC1 `EC PRIVATE KEY` DER."""
+    try:
+        t = parse(der)
+        if t.tag != TAG_SEQUENCE:
+            raise _bad_key("malformed private key")
+        k = children(der, t)
+        if kind_hint == "ec":
+            return _p256_from_sec1(der, 0, len(der))
+        if len(k) < 3 or k[0].tag != TAG_INTEGER or k[1].tag != TAG_SEQUENCE or k[2].tag != TAG_OCTET_STRING:
+            raise _bad_key("malformed PKCS#8 private key")
+        alg = children(der, k[1])
+        if len(alg) < 1 or alg[0].tag != TAG_OID:
+            raise _bad_key("malformed PKCS#8 algorithm")
+        oid: str = decode_oid(der, alg[0])
+        inner: list[int] = decode_octet_string(der, k[2])
+        if oid == OID_KEY_ED25519:
+            it = parse(inner)
+            if it.tag != TAG_OCTET_STRING or it.end - it.body != 32:
+                raise _bad_key("malformed Ed25519 private key")
+            return ed25519_key(inner[it.body:it.end])
+        if oid == OID_KEY_EC:
+            if len(alg) < 2 or alg[1].tag != TAG_OID or decode_oid(der, alg[1]) != OID_CURVE_P256:
+                raise _bad_key("only P-256 EC private keys are supported")
+            return _p256_from_sec1(inner, 0, len(inner))
+        raise _bad_key("unsupported private key algorithm " + oid)
+    except Asn1Error as e:
+        raise _bad_key("malformed private key")
+
+def load_private_key_pem(data: list[int]) -> PrivateKey:
+    """The first `PRIVATE KEY` (PKCS#8) or `EC PRIVATE KEY` (SEC1) block of `data`."""
+    for b in decode_all(data):
+        if b.type == "PRIVATE" + " KEY":
+            return parse_private_key_der(b.data, "pkcs8")
+        if b.type == "EC PRIVATE" + " KEY":
+            return parse_private_key_der(b.data, "ec")
+    raise _bad_key("no private key block found")
+
+def sign_message(key: PrivateKey, scheme: int, message: list[int]) -> list[int]:
+    if scheme != key.scheme():
+        raise TlsError(ALERT_INTERNAL_ERROR, "signature scheme does not match the key")
+    if key.kind == KEY_ED25519:
+        return sign_bytes(key.secret, message)
+    digest: list[int] = sha256(message)
+    return sig_to_der(ecdsa_sign(key.secret, digest))
+
+def verify_message(cert: Certificate, scheme: int, message: list[int], signature: list[int]) -> bool:
+    """Verify a CertificateVerify signature with the public key of `cert`."""
+    if scheme == SIG_ED25519:
+        if cert.key_alg_oid != OID_KEY_ED25519 or len(cert.public_key) != 32:
+            return False
+        return verify_bytes(cert.public_key, message, signature)
+    if scheme == SIG_ECDSA_SECP256R1_SHA256:
+        if cert.key_alg_oid != OID_KEY_EC or cert.key_params_oid != OID_CURVE_P256:
+            return False
+        raw: list[int] = sig_from_der(signature)
+        if len(raw) != 64:
+            return False
+        return ecdsa_verify(cert.public_key, sha256(message), raw)
+    return False
+
+def cert_key_kind(cert: Certificate) -> int:
+    if cert.key_alg_oid == OID_KEY_ED25519:
+        return KEY_ED25519
+    if cert.key_alg_oid == OID_KEY_EC and cert.key_params_oid == OID_CURVE_P256:
+        return KEY_P256
+    return KEY_NONE
+
+def _link_signature(child: Certificate, parent: Certificate) -> int:
+    """SIG_OK, SIG_BAD or SIG_UNSUPPORTED for the signature of `child` made by `parent`."""
+    s: int = check_signature_from(child, parent)
+    if s != SIG_UNSUPPORTED:
+        return s
+    if child.sig_alg_oid == OID_SIG_ECDSA_SHA256 or child.sig_alg_oid == OID_SIG_ECDSA_SHA384:
+        if parent.key_alg_oid != OID_KEY_EC or parent.key_params_oid != OID_CURVE_P256:
+            return SIG_UNSUPPORTED
+        raw: list[int] = sig_from_der(child.signature)
+        if len(raw) != 64:
+            return SIG_BAD
+        hn: str = "sha256"
+        if child.sig_alg_oid == OID_SIG_ECDSA_SHA384:
+            hn = "sha384"
+        if ecdsa_verify_message(parent.public_key, child.tbs, raw, hn):
+            return SIG_OK
+        return SIG_BAD
+    return SIG_UNSUPPORTED
+
+class ChainResult:
+    def __init__(self, ok: bool, alert: int, error: str):
+        self.ok = ok
+        self.alert = alert
+        self.error = error
+
+def _alert_for(kind: str) -> int:
+    if kind == "expired" or kind == "not_yet_valid":
+        return ALERT_CERTIFICATE_EXPIRED
+    if kind == "unknown_authority":
+        return ALERT_UNKNOWN_CA
+    if kind == "unsupported_signature":
+        return ALERT_UNSUPPORTED_CERTIFICATE
+    return ALERT_BAD_CERTIFICATE
+
+def verify_chain_with_roots(chain: list[Certificate], roots: list[Certificate], now: int, host: str, usages: list[str]) -> ChainResult:
+    """Validate `chain` (leaf first) against `roots` for `host` (empty host: no name check).
+    x509 does the path building and policy checks; every signature in the path is then checked
+    here, because ECDSA links are verified with tigr-p256, which x509 does not use yet."""
+    leaf: Certificate = chain[0]
+    inter: list[Certificate] = []
+    i = 1
+    while i < len(chain):
+        inter.append(chain[i])
+        i = i + 1
+    opts: VerifyOptions = VerifyOptions(now, roots, inter)
+    opts.allow_unverified_signatures = True
+    opts.dns_name = host
+    opts.usages = usages
+    res = verify_chain(leaf, opts)
+    if not res.ok:
+        return ChainResult(False, _alert_for(res.kind), res.error)
+    path: list[Certificate] = res.chain
+    j = 0
+    while j + 1 < len(path):
+        s: int = _link_signature(path[j], path[j + 1])
+        if s == SIG_BAD:
+            return ChainResult(False, ALERT_BAD_CERTIFICATE, "certificate signature check failed")
+        if s == SIG_UNSUPPORTED:
+            return ChainResult(False, ALERT_UNSUPPORTED_CERTIFICATE, "certificate signature algorithm is not supported")
+        j = j + 1
+    return ChainResult(True, 0, "")
+
+def spki_sha256(cert: Certificate) -> list[int]:
+    return sha256(cert.spki)
+
+def cert_sha256(cert: Certificate) -> list[int]:
+    return sha256(cert.raw)

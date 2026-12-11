@@ -1,0 +1,162 @@
+# Interop client: connects to an echo server over TLS and reports what happened on one line each.
+#   tigr_client @tigr HOST:PORT SERVER_NAME [--roots PEM] [--pin-cert PEM] [--pin-spki PEM] [--insecure]
+#       [--no-hostname] [--alpn a,b] [--client-cert CHAIN.pem KEY.pem] [--bytes N] [--resume] [--keyupdate]
+#       [--suites 1301,1302,1303] [--groups 1d,17]
+import sys
+from cli import cli_args, arg_value, arg_flag, split_csv, file_bytes
+from osenv import os_random, os_unix_ms
+from tigr_net import err_name
+from tls_net import tls_dial, TlsConn
+from tls import ClientConfig, Session, load_private_key_pem, suite_name
+from x509 import parse_certificates_pem, parse_certificate
+from sha2 import sha256
+
+def hexint(s: str) -> int:
+    v = 0
+    for ch in s:
+        o = ord(ch)
+        d = 0
+        if o >= 48 and o <= 57:
+            d = o - 48
+        else:
+            d = (o | 32) - 87
+        v = v * 16 + d
+    return v
+
+def pattern(n: int, salt: int) -> list[u8]:
+    out: list[u8] = []
+    i = 0
+    while i < n:
+        out.append(u8((i * 7 + salt + (i >> 8)) & 255))
+        i = i + 1
+    return out
+
+def build_cfg(args: list[str], sessions) -> ClientConfig:
+    cfg = ClientConfig(args[1])
+    cfg.seed = os_random(48)
+    cfg.now_ms = os_unix_ms()
+    roots = arg_value(args, "--roots", "")
+    if roots != "":
+        cfg.roots = parse_certificates_pem(file_bytes(roots))
+    pc = arg_value(args, "--pin-cert", "")
+    if pc != "":
+        c = parse_certificates_pem(file_bytes(pc))[0]
+        cfg.pinned_certs = [sha256(c.raw)]
+    ps = arg_value(args, "--pin-spki", "")
+    if ps != "":
+        c2 = parse_certificates_pem(file_bytes(ps))[0]
+        cfg.pinned_spki = [sha256(c2.spki)]
+    if arg_flag(args, "--insecure"):
+        cfg.insecure_skip_verify = True
+    if arg_flag(args, "--no-hostname"):
+        cfg.check_hostname = False
+    cfg.alpn = split_csv(arg_value(args, "--alpn", ""))
+    sv = arg_value(args, "--suites", "")
+    if sv != "":
+        ss: list[int] = []
+        for p in split_csv(sv):
+            ss.append(hexint(p))
+        cfg.suites = ss
+    gv = arg_value(args, "--groups", "")
+    if gv != "":
+        gs: list[int] = []
+        for p in split_csv(gv):
+            gs.append(hexint(p))
+        cfg.groups = gs
+    cc = arg_value(args, "--client-cert", "")
+    if cc != "":
+        from_pem = parse_certificates_pem(file_bytes(cc))
+        chain: list[list[int]] = []
+        for x in from_pem:
+            chain.append(x.raw)
+        cfg.client_chain = chain
+        cfg.client_key = load_private_key_pem(file_bytes(arg_value(args, "--client-key", "")))
+        cfg.has_client_cert = True
+    cfg.sessions = sessions
+    return cfg
+
+def exchange(t: TlsConn, n: int, salt: int) -> int:
+    data = pattern(n, salt)
+    w = t.write(data, 0, n)
+    if w < 0:
+        print("FAIL write " + t.error_text())
+        return 2
+    got: list[u8] = []
+    i = 0
+    while i < n:
+        got.append(u8(0))
+        i = i + 1
+    done = 0
+    while done < n:
+        r = t.read(got, done, n - done)
+        if r <= 0:
+            print("FAIL read " + str(r) + " " + t.error_text())
+            return 2
+        done = done + r
+    k = 0
+    while k < n:
+        if got[k] != data[k]:
+            print("FAIL echo mismatch at " + str(k))
+            return 2
+        k = k + 1
+    return 0
+
+class Outcome:
+    def __init__(self):
+        self.rc = 0
+        self.sessions: list[Session] = []
+        self.resumed = False
+
+def run_one(args: list[str], sessions: list[Session], label: str) -> Outcome:
+    out = Outcome()
+    cfg = build_cfg(args, sessions)
+    t = tls_dial(args[0], cfg, 8000)
+    if t.err < 0:
+        print("HSFAIL " + t.error_text())
+        out.rc = 3
+        return out
+    out.resumed = t.tls.did_resume()
+    print("OK " + label + " suite=" + suite_name(t.tls.cipher_suite()) + " group=" + str(t.tls.key_exchange_group()) + " alpn=" + t.tls.alpn_protocol() + " resumed=" + str(t.tls.did_resume()))
+    n = int(arg_value(args, "--bytes", "11"))
+    rc = exchange(t, n, 1)
+    if rc != 0:
+        out.rc = rc
+        return out
+    if arg_flag(args, "--keyupdate"):
+        t.tls.key_update(True)
+        rc = exchange(t, 33, 2)
+        if rc == 0:
+            rc = exchange(t, 17, 3)
+        if rc != 0:
+            out.rc = rc
+            return out
+        print("KEYUPDATE ok")
+    print("ECHO ok " + str(n))
+    out.sessions = t.tls.take_sessions()
+    print("SESSIONS " + str(len(out.sessions)))
+    clean = t.close_and_wait(3000)
+    if clean:
+        print("CLOSE clean")
+    else:
+        print("CLOSE unclean")
+    return out
+
+def main() -> int:
+    args = cli_args()
+    first = run_one(args, [], "first")
+    if first.rc != 0:
+        return first.rc
+    if arg_flag(args, "--resume"):
+        if len(first.sessions) == 0:
+            print("FAIL no session ticket received")
+            return 4
+        second = run_one(args, first.sessions, "second")
+        if second.rc != 0:
+            return second.rc
+        if not second.resumed:
+            print("FAIL second connection did not resume")
+            return 5
+        print("RESUMED ok")
+    return 0
+
+sys.exit(main())

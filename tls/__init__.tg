@@ -1,0 +1,25 @@
+"""TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server.
+
+    from tls import ClientConfig, new_client
+
+    cfg = ClientConfig("example.org")
+    cfg.seed = secure_random_bytes(48)
+    cfg.now_ms = unix_time_ms
+    cfg.roots = trusted_certificates
+    conn = new_client(cfg)
+    send(conn.take_output())            # ClientHello
+    conn.feed(received_bytes)           # False once the connection failed
+    send(conn.take_output())
+    conn.write(request); response = conn.read()
+
+See README.md for the full API.
+"""
+
+from ._wire import TlsError, alert_name
+from ._wire import ALERT_CLOSE_NOTIFY, ALERT_UNEXPECTED_MESSAGE, ALERT_BAD_RECORD_MAC, ALERT_HANDSHAKE_FAILURE, ALERT_BAD_CERTIFICATE, ALERT_ILLEGAL_PARAMETER, ALERT_UNKNOWN_CA, ALERT_DECODE_ERROR, ALERT_DECRYPT_ERROR, ALERT_PROTOCOL_VERSION, ALERT_INTERNAL_ERROR, ALERT_NO_APPLICATION_PROTOCOL, ALERT_CERTIFICATE_EXPIRED, ALERT_CERTIFICATE_REQUIRED
+from ._ks import TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, suite_name
+from ._msgs import GROUP_X25519, GROUP_SECP256R1, SIG_ED25519, SIG_ECDSA_SECP256R1_SHA256
+from ._sig import PrivateKey, ed25519_key, p256_key, load_private_key_pem, KEY_ED25519, KEY_P256
+from ._state import ClientConfig, ServerConfig, ServerCert, Session
+from ._conn import Connection, new_client, new_server
+from ._rand import scripted_entropy, Entropy

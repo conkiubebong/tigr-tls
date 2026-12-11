@@ -1,0 +1,9 @@
+# Operating system randomness and clock for the Windows interop programs.
+from win32.random import random_bytes as _random_bytes
+from win32.clock import unix_millis
+
+def os_random(n: int) -> list[int]:
+    return _random_bytes(n)
+
+def os_unix_ms() -> int:
+    return unix_millis()

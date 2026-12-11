@@ -1,0 +1,54 @@
+# In-process handshakes between this library's client and server over generated certificates:
+# Ed25519 and P-256 chains, mixed chains, failures, ALPN, suites, groups, resumption, KeyUpdate, client auth.
+from support import Checker, tohex
+from harness import *
+from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
+from x509 import parse_certificate
+
+c = Checker()
+
+def full(name: str, chain: str, key: str, root: str, host: str, tag: int) -> None:
+    sc = server_config(chain, key, tag)
+    cc = client_config(host, root, tag + 1)
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    if cl.has_failed():
+        print(name + " client: " + cl.error_message())
+    if sv.has_failed():
+        print(name + " server: " + sv.error_message())
+    c.check(name + " client done", cl.is_handshake_complete())
+    c.check(name + " server done", sv.is_handshake_complete())
+    cl.write([1, 2, 3])
+    sv.write([4, 5])
+    pump(cl, sv)
+    c.check(name + " c->s data", sv.read() == [1, 2, 3])
+    c.check(name + " s->c data", cl.read() == [4, 5])
+
+def fails(name: str, chain: str, key: str, root: str, host: str, tag: int, want_alert: int) -> None:
+    sc = server_config(chain, key, tag)
+    cc = client_config(host, root, tag + 1)
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    c.check(name + " client failed", cl.has_failed())
+    c.check(name + " alert " + str(want_alert) + " got " + str(cl.error_alert()), cl.error_alert() == want_alert)
+    c.check(name + " not complete", not cl.is_handshake_complete())
+    c.check(name + " server failed too", sv.has_failed())
+
+full("ed25519", "server_ed25519", "server_ed25519", "ca_ed25519", "localhost", 1)
+full("p256", "server_p256", "server_p256", "ca_p256", "localhost", 3)
+full("p256 chain", "chain_p256", "chain_leaf_p256", "ca_p256", "localhost", 5)
+full("ed25519 chain", "chain_ed25519", "chain_leaf_ed25519", "ca_ed25519", "localhost", 7)
+full("p256 by ed25519 root", "server_p256_by_ed", "server_p256_by_ed", "ca_mixed_ed", "localhost", 9)
+full("ed25519 by p256 root", "server_ed_by_p256", "server_ed_by_p256", "ca_mixed_p256", "localhost", 11)
+full("ip literal", "server_p256", "server_p256", "ca_p256", "127.0.0.1", 13)
+
+fails("expired", "expired_p256", "expired_p256", "ca_p256", "localhost", 21, 45)
+fails("wrong host", "wronghost_p256", "wronghost_p256", "ca_p256", "localhost", 23, 42)
+fails("untrusted", "untrusted_p256", "untrusted_p256", "ca_p256", "localhost", 25, 48)
+fails("untrusted ed", "untrusted_ed25519", "untrusted_ed25519", "ca_ed25519", "localhost", 27, 48)
+fails("expired ed", "expired_ed25519", "expired_ed25519", "ca_ed25519", "localhost", 29, 45)
+fails("wrong root type", "server_p256", "server_p256", "ca_ed25519", "localhost", 31, 48)
+
+c.finish()

@@ -1,0 +1,153 @@
+"""Record layer (RFC 8446 section 5): framing, AEAD protection, sequence numbers."""
+
+from aead import Aead, new_aead
+from ._wire import TlsError, put_u8, put_u16, zeros, append_all
+from ._wire import ALERT_UNEXPECTED_MESSAGE, ALERT_BAD_RECORD_MAC, ALERT_RECORD_OVERFLOW, ALERT_DECODE_ERROR, ALERT_PROTOCOL_VERSION, ALERT_INTERNAL_ERROR
+from ._wire import CT_CHANGE_CIPHER_SPEC, CT_ALERT, CT_HANDSHAKE, CT_APPLICATION_DATA
+from ._ks import suite_aead, suite_key_len, suite_hash, hkdf_expand_label
+
+MAX_PLAINTEXT: int = 16384
+MAX_CIPHERTEXT: int = 16640
+
+class CipherState:
+    """One direction of record protection. Inactive means plaintext records."""
+    def __init__(self):
+        self.active = False
+        self.aead: Aead = new_aead("chacha20-poly1305", zeros(32))
+        self.iv: list[int] = []
+        self.seq = 0
+        self.secret: list[int] = []
+        self.suite = 0
+
+    def install(self, suite: int, secret: list[int]) -> None:
+        h: str = suite_hash(suite)
+        key: list[int] = hkdf_expand_label(h, secret, "key", [], suite_key_len(suite))
+        self.iv = hkdf_expand_label(h, secret, "iv", [], 12)
+        self.aead = new_aead(suite_aead(suite), key)
+        self.secret = secret
+        self.suite = suite
+        self.seq = 0
+        self.active = True
+
+    def next_nonce(self) -> list[int]:
+        nonce: list[int] = []
+        i = 0
+        while i < 12:
+            nonce.append(self.iv[i])
+            i = i + 1
+        s: int = self.seq
+        j = 11
+        while j >= 4:
+            nonce[j] = nonce[j] ^ (s & 255)
+            s = s >> 8
+            j = j - 1
+        self.seq = self.seq + 1
+        return nonce
+
+class Record:
+    """A parsed record. `have` is False when more bytes are needed."""
+    def __init__(self, have: bool, ctype: int, data: list[int]):
+        self.have = have
+        self.ctype = ctype
+        self.data = data
+
+class RecordReader:
+    def __init__(self):
+        self.buf: list[int] = []
+        self.start = 0
+        self.state: CipherState = CipherState()
+
+    def push(self, data: list[int]) -> None:
+        if self.start > 65536 and self.start * 2 > len(self.buf):
+            self.buf = self.buf[self.start:]
+            self.start = 0
+        append_all(self.buf, data)
+
+    def pending(self) -> int:
+        return len(self.buf) - self.start
+
+    def next_record(self) -> Record:
+        avail: int = len(self.buf) - self.start
+        if avail < 5:
+            return Record(False, 0, [])
+        s: int = self.start
+        ctype: int = self.buf[s]
+        vmajor: int = self.buf[s + 1]
+        length: int = self.buf[s + 3] * 256 + self.buf[s + 4]
+        if ctype != CT_CHANGE_CIPHER_SPEC and ctype != CT_ALERT and ctype != CT_HANDSHAKE and ctype != CT_APPLICATION_DATA:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "unknown record content type " + str(ctype))
+        if vmajor != 3:
+            raise TlsError(ALERT_PROTOCOL_VERSION, "record version is not TLS")
+        if length > MAX_CIPHERTEXT:
+            raise TlsError(ALERT_RECORD_OVERFLOW, "record too long")
+        if length == 0 and ctype != CT_APPLICATION_DATA:
+            raise TlsError(ALERT_DECODE_ERROR, "empty record")
+        if avail < 5 + length:
+            return Record(False, 0, [])
+        body: list[int] = self.buf[s + 5:s + 5 + length]
+        header: list[int] = self.buf[s:s + 5]
+        self.start = s + 5 + length
+        if not self.state.active:
+            if length > MAX_PLAINTEXT:
+                raise TlsError(ALERT_RECORD_OVERFLOW, "plaintext record too long")
+            return Record(True, ctype, body)
+        if ctype == CT_CHANGE_CIPHER_SPEC:
+            return Record(True, ctype, body)
+        if ctype != CT_APPLICATION_DATA:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "unprotected record after keys were installed")
+        if length < 17:
+            raise TlsError(ALERT_BAD_RECORD_MAC, "record too short")
+        nonce: list[int] = self.state.next_nonce()
+        r = self.state.aead.try_open(nonce, body, header)
+        if not r.ok:
+            raise TlsError(ALERT_BAD_RECORD_MAC, "record authentication failed")
+        pt: list[int] = r.plaintext
+        n: int = len(pt)
+        while n > 0 and pt[n - 1] == 0:
+            n = n - 1
+        if n == 0:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "record has no content type")
+        inner_type: int = pt[n - 1]
+        n = n - 1
+        if n > MAX_PLAINTEXT:
+            raise TlsError(ALERT_RECORD_OVERFLOW, "decrypted record too long")
+        if inner_type != CT_ALERT and inner_type != CT_HANDSHAKE and inner_type != CT_APPLICATION_DATA:
+            raise TlsError(ALERT_UNEXPECTED_MESSAGE, "bad inner content type " + str(inner_type))
+        return Record(True, inner_type, pt[0:n])
+
+class RecordWriter:
+    def __init__(self):
+        self.state: CipherState = CipherState()
+        self.first_hello_version = 0x0303
+
+    def seal_record(self, ctype: int, payload: list[int], legacy_version: int) -> list[int]:
+        out: list[int] = []
+        if not self.state.active:
+            put_u8(out, ctype)
+            put_u16(out, legacy_version)
+            put_u16(out, len(payload))
+            append_all(out, payload)
+            return out
+        inner: list[int] = payload[0:len(payload)]
+        inner.append(ctype)
+        header: list[int] = [CT_APPLICATION_DATA, 3, 3, ((len(inner) + 16) >> 8) & 255, (len(inner) + 16) & 255]
+        nonce: list[int] = self.state.next_nonce()
+        sealed: list[int] = self.state.aead.seal(nonce, inner, header)
+        out = header
+        append_all(out, sealed)
+        return out
+
+    def write(self, ctype: int, payload: list[int], legacy_version: int) -> list[int]:
+        """Fragment `payload` into records of at most 2^14 bytes."""
+        out: list[int] = []
+        if len(payload) <= MAX_PLAINTEXT:
+            return self.seal_record(ctype, payload, legacy_version)
+        pos = 0
+        n: int = len(payload)
+        while pos < n:
+            end: int = pos + MAX_PLAINTEXT
+            if end > n:
+                end = n
+            append_all(out, self.seal_record(ctype, payload[pos:end], legacy_version))
+            pos = end
+        return out

@@ -1,0 +1,34 @@
+# Operating system randomness and clock for the Linux interop programs (glibc getrandom, clock_gettime).
+import mem
+
+@extern("C", dll="libc.so.6", name="calloc")
+def _l_calloc(n: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="getrandom")
+def _l_getrandom(buf: int, n: int, flags: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="clock_gettime")
+def _l_clock_gettime(clock: i32, ts: int) -> i32:
+    pass
+
+def os_random(n: int) -> list[int]:
+    p: int = _l_calloc(1, n + 16)
+    got = 0
+    while got < n:
+        r: int = _l_getrandom(p + got, n - got, u32(0))
+        if r <= 0:
+            raise OSError("getrandom failed")
+        got = got + r
+    out: list[int] = []
+    i = 0
+    while i < n:
+        out.append(int(mem.read_u8(p + i)))
+        i = i + 1
+    return out
+
+def os_unix_ms() -> int:
+    p: int = _l_calloc(1, 64)
+    _l_clock_gettime(i32(0), p)
+    return mem.read_i64(p) * 1000 + mem.read_i64(p + 8) // 1000000

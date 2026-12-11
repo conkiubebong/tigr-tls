@@ -1,0 +1,55 @@
+# A TLS 1.3 client and server talking to each other in one process, no sockets: the sans-IO engine moves bytes
+# between two Connection objects. Run from the repository root:
+#   daomai run examples/loopback.tg --path . --path <dependency folders>   (or build with --release: much faster)
+import fs
+from tls import ClientConfig, ServerConfig, new_client, new_server, load_private_key_pem
+from x509 import parse_certificates_pem
+from pem import decode_all
+
+def secure_random(n: int) -> list[int]:
+    # A real program takes these from the operating system (BCryptGenRandom, getrandom).
+    # The fixed bytes below keep the example deterministic; never use fixed bytes for real traffic.
+    out: list[int] = []
+    i = 0
+    while i < n:
+        out.append((i * 29 + 17) & 255)
+        i = i + 1
+    return out
+
+pem = fs.read_bytes("work/fixtures/server_p256.pem")
+chain: list[list[int]] = []
+for block in decode_all(pem):
+    chain.append(block.data)
+leaf = parse_certificates_pem(pem)[0]
+
+server_cfg = ServerConfig()
+server_cfg.seed = secure_random(48)
+server_cfg.now_ms = 1797033600000                 # the clock is the caller's: Unix milliseconds
+server_cfg.alpn = ["h2", "http/1.1"]
+server_cfg.add_certificate(chain, load_private_key_pem(fs.read_bytes("work/fixtures/server_p256.key")), leaf)
+
+client_cfg = ClientConfig("localhost")
+client_cfg.seed = secure_random(48)
+client_cfg.now_ms = 1797033600000
+client_cfg.roots = parse_certificates_pem(fs.read_bytes("work/fixtures/ca_p256.pem"))
+client_cfg.alpn = ["http/1.1"]
+
+client = new_client(client_cfg)
+server = new_server(server_cfg)
+round = 0
+while round < 8:
+    server.feed(client.take_output())             # bytes the client wants to send go to the server
+    client.feed(server.take_output())             # and the other way round
+    round = round + 1
+print("handshake:", client.is_handshake_complete(), server.is_handshake_complete())
+print("suite:", client.cipher_suite_name(), "alpn:", client.alpn_protocol())
+
+client.write([104, 105])                          # "hi"
+server.feed(client.take_output())
+print("server read:", server.read())
+server.write([111, 107])                          # "ok"
+client.feed(server.take_output())
+print("client read:", client.read())
+client.close()
+server.feed(client.take_output())
+print("server saw close_notify:", server.is_peer_closed())

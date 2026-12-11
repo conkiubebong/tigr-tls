@@ -1,0 +1,242 @@
+# RFC 8448 example traces replayed byte for byte through the sans-IO client and server.
+# Sections 3 (simple 1-RTT), 5 (HelloRetryRequest) and 7 (compatibility mode) in both roles, plus the
+# PSK binder and early secret of section 4. The traces use an RSA-PSS certificate, which Tigr cannot
+# sign or verify yet: the client skips certificate checks (insecure_skip_verify) and the server
+# replays the recorded CertificateVerify signature. Everything else is produced or checked by the
+# library and compared with the RFC bytes.
+# Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/tg.ps1 tests/test_rfc8448.tg
+from support import Checker, unhex, tohex, read_lines
+from tls import ClientConfig, ServerConfig, new_client, new_server, p256_key, PrivateKey
+from tls._rand import scripted_entropy
+from tls._msgs import parse_certificate_msg, parse_certificate_verify, parse_new_session_ticket, parse_client_hello
+from tls._ks import extract, derive_secret, finished_verify_data, hash_bytes
+from x509 import parse_certificate
+
+class Vectors:
+    def __init__(self):
+        self.map: dict[str, str] = {}
+    def load(self, path: str) -> None:
+        for line in read_lines(path):
+            sp = line.find(" ")
+            if sp > 0:
+                self.map[line[0:sp]] = line[sp + 1:]
+    def hexof(self, key: str) -> str:
+        if key not in self.map:
+            print("MISSING VECTOR " + key)
+            return ""
+        return self.map[key]
+    def get(self, key: str) -> list[int]:
+        return unhex(self.hexof(key))
+
+def cat(a: list[int], b: list[int]) -> list[int]:
+    out: list[int] = []
+    out.extend(a)
+    out.extend(b)
+    return out
+
+def rfc_cert_chain(vs: Vectors, sec: str) -> list[int]:
+    msg = vs.get(sec + "|server|construct_a_Certificate_handshake_message|Certificate#1")
+    m = parse_certificate_msg(msg[4:])
+    return m.entries[0].der
+
+def server_config(vs: Vectors, sec: str, entropy: list[int], groups: list[int]) -> ServerConfig:
+    cfg = ServerConfig()
+    cfg.suites = [0x1301]
+    cfg.groups = groups
+    cfg.use_test_entropy = True
+    cfg.test_entropy = scripted_entropy(entropy)
+    der = rfc_cert_chain(vs, sec)
+    leaf = parse_certificate(der)
+    cfg.add_certificate([der], PrivateKey(2, [], []), leaf)
+    cv = vs.get(sec + "|server|construct_a_CertificateVerify_handshake_message|CertificateVerify#1")
+    cvm = parse_certificate_verify(cv[4:])
+    cfg.test_signature = cvm.signature
+    cfg.test_signature_scheme = cvm.scheme
+    ee = vs.get(sec + "|server|construct_an_EncryptedExtensions_handshake_message|EncryptedExtensions#1")
+    cfg.test_extra_ee = ee[6:]
+    return cfg
+
+def check_secrets(c: Checker, vs: Vectors, name: str, conn, sec: str) -> None:
+    s = conn.traffic_secrets()
+    c.eq(name + " c hs traffic", tohex(s[0]), vs.hexof(sec + "|server|derive_secret_tls13_c_hs_traffic|expanded#1"))
+    c.eq(name + " s hs traffic", tohex(s[1]), vs.hexof(sec + "|server|derive_secret_tls13_s_hs_traffic|expanded#1"))
+    c.eq(name + " c ap traffic", tohex(s[2]), vs.hexof(sec + "|server|derive_secret_tls13_c_ap_traffic|expanded#1"))
+    c.eq(name + " s ap traffic", tohex(s[3]), vs.hexof(sec + "|server|derive_secret_tls13_s_ap_traffic|expanded#1"))
+
+def replay_client(c: Checker, vs: Vectors, sec: str, compat: bool) -> None:
+    name = "sec" + sec + " client"
+    cfg = ClientConfig("server")
+    cfg.insecure_skip_verify = True
+    cfg.test_client_hello = vs.get(sec + "|client|construct_a_ClientHello_handshake_message|ClientHello#1")
+    cfg.use_test_entropy = True
+    cfg.test_entropy = scripted_entropy(vs.get(sec + "|client|create_an_ephemeral_x25519_key_pair|private_key#1"))
+    cl = new_client(cfg)
+    c.eq(name + " ClientHello record", tohex(cl.take_output()), vs.hexof(sec + "|client|send_handshake_record|complete_record#1"))
+    flight = cat(vs.get(sec + "|server|send_handshake_record|complete_record#1"), [])
+    if compat:
+        flight = cat(flight, vs.get(sec + "|server|send_change_cipher_spec_record|complete_record#1"))
+    flight = cat(flight, vs.get(sec + "|server|send_handshake_record|complete_record#2"))
+    ok = cl.feed(flight)
+    if not ok:
+        print(name + " failed: " + cl.error_message())
+    c.check(name + " feed ok", ok)
+    c.check(name + " handshake complete", cl.is_handshake_complete())
+    want = ""
+    if compat:
+        want = vs.hexof(sec + "|client|send_change_cipher_spec_record|complete_record#1")
+    want = want + vs.hexof(sec + "|client|send_handshake_record|complete_record#2")
+    c.eq(name + " client Finished", tohex(cl.take_output()), want)
+    check_secrets(c, vs, name, cl, sec)
+    c.eq(name + " resumption master", tohex(cl.resumption_master_secret()), vs.hexof(sec + "|client|derive_secret_tls13_res_master|expanded#1"))
+    c.check(name + " cipher", cl.cipher_suite() == 0x1301)
+    if sec == "3":
+        c.check(name + " feed NewSessionTicket", cl.feed(vs.get("3|server|send_handshake_record|complete_record#3")))
+        ss = cl.take_sessions()
+        c.check(name + " one session", len(ss) == 1)
+        if len(ss) == 1:
+            c.eq(name + " ticket psk", tohex(ss[0].secret), vs.hexof("3|server|generate_resumption_secret_tls13_resumption|expanded#1"))
+            c.check(name + " ticket bytes", len(ss[0].ticket) == 178)
+    if sec == "3":
+        payload = vs.get(sec + "|client|send_application_data_record|payload#1")
+        cl.write(payload)
+        c.eq(name + " app data out", tohex(cl.take_output()), vs.hexof(sec + "|client|send_application_data_record|complete_record#1"))
+        c.check(name + " feed app data", cl.feed(vs.get(sec + "|server|send_application_data_record|complete_record#1")))
+        c.check(name + " app data in", cl.read() == payload)
+    cl.close()
+    c.eq(name + " close_notify", tohex(cl.take_output()), vs.hexof(sec + "|client|send_alert_record|complete_record#1"))
+    c.check(name + " feed server alert", cl.feed(vs.get(sec + "|server|send_alert_record|complete_record#1")))
+    c.check(name + " peer closed", cl.is_peer_closed())
+
+def replay_server(c: Checker, vs: Vectors, sec: str, compat: bool) -> None:
+    name = "sec" + sec + " server"
+    sh = vs.get(sec + "|server|construct_a_ServerHello_handshake_message|ServerHello#1")
+    ent = cat(sh[6:38], vs.get(sec + "|server|create_an_ephemeral_x25519_key_pair|private_key#1"))
+    cfg = server_config(vs, sec, ent, [0x001d])
+    if sec == "3":
+        nst = vs.get("3|server|construct_a_NewSessionTicket_handshake_message|NewSessionTicket#1")
+        m = parse_new_session_ticket(nst[4:])
+        cfg.ticket_lifetime_s = m.lifetime
+        cfg.test_ticket = m.ticket
+        cfg.test_ticket_nonce = m.nonce
+        cfg.test_ticket_age_add = m.age_add
+        cfg.test_ticket_extension = nst[len(nst) - 8:]
+    else:
+        cfg.tickets = 0
+    sv = new_server(cfg)
+    ok = sv.feed(vs.get(sec + "|client|send_handshake_record|complete_record#1"))
+    if not ok:
+        print(name + " failed: " + sv.error_message())
+    c.check(name + " feed ok", ok)
+    want = vs.hexof(sec + "|server|send_handshake_record|complete_record#1")
+    if compat:
+        want = want + vs.hexof(sec + "|server|send_change_cipher_spec_record|complete_record#1")
+    want = want + vs.hexof(sec + "|server|send_handshake_record|complete_record#2")
+    c.eq(name + " server flight", tohex(sv.take_output()), want)
+    fin = vs.get(sec + "|client|send_handshake_record|complete_record#2")
+    if compat:
+        fin = cat(vs.get(sec + "|client|send_change_cipher_spec_record|complete_record#1"), fin)
+    ok2 = sv.feed(fin)
+    if not ok2:
+        print(name + " failed: " + sv.error_message())
+    c.check(name + " client Finished accepted", ok2)
+    c.check(name + " handshake complete", sv.is_handshake_complete())
+    check_secrets(c, vs, name, sv, sec)
+    c.eq(name + " resumption master", tohex(sv.resumption_master_secret()), vs.hexof(sec + "|client|derive_secret_tls13_res_master|expanded#1"))
+    if sec == "3":
+        c.eq(name + " NewSessionTicket record", tohex(sv.take_output()), vs.hexof("3|server|send_handshake_record|complete_record#3"))
+    if sec == "3":
+        payload = vs.get(sec + "|server|send_application_data_record|payload#1")
+        sv.write(payload)
+        c.eq(name + " app data out", tohex(sv.take_output()), vs.hexof(sec + "|server|send_application_data_record|complete_record#1"))
+        c.check(name + " feed app data", sv.feed(vs.get(sec + "|client|send_application_data_record|complete_record#1")))
+        c.check(name + " app data in", sv.read() == vs.get(sec + "|client|send_application_data_record|payload#1"))
+    c.check(name + " feed client alert", sv.feed(vs.get(sec + "|client|send_alert_record|complete_record#1")))
+    c.check(name + " peer closed", sv.is_peer_closed())
+    sv.close()
+    c.eq(name + " close_notify", tohex(sv.take_output()), vs.hexof(sec + "|server|send_alert_record|complete_record#1"))
+
+def replay_hrr_client(c: Checker, vs: Vectors) -> None:
+    name = "sec5 client"
+    cfg = ClientConfig("server")
+    cfg.insecure_skip_verify = True
+    cfg.test_client_hello = vs.get("5|client|construct_a_ClientHello_handshake_message|ClientHello#1")
+    cfg.test_client_hello2 = vs.get("5|client|construct_a_ClientHello_handshake_message|ClientHello#2")
+    cfg.use_test_entropy = True
+    ent = cat(vs.get("5|client|create_an_ephemeral_x25519_key_pair|private_key#1"), vs.get("5|client|create_an_ephemeral_P-256_key_pair|private_key#1"))
+    cfg.test_entropy = scripted_entropy(ent)
+    cl = new_client(cfg)
+    c.eq(name + " ClientHello", tohex(cl.take_output()), vs.hexof("5|client|send_handshake_record|complete_record#1"))
+    ok = cl.feed(vs.get("5|server|send_handshake_record|complete_record#1"))
+    if not ok:
+        print(name + " failed: " + cl.error_message())
+    c.check(name + " HelloRetryRequest accepted", ok)
+    c.eq(name + " second ClientHello", tohex(cl.take_output()), vs.hexof("5|client|send_handshake_record|complete_record#2"))
+    flight = cat(vs.get("5|server|send_handshake_record|complete_record#2"), vs.get("5|server|send_handshake_record|complete_record#3"))
+    ok2 = cl.feed(flight)
+    if not ok2:
+        print(name + " failed: " + cl.error_message())
+    c.check(name + " flight accepted", ok2)
+    c.check(name + " handshake complete", cl.is_handshake_complete())
+    c.eq(name + " client Finished", tohex(cl.take_output()), vs.hexof("5|client|send_handshake_record|complete_record#3"))
+    c.check(name + " group is P-256", cl.key_exchange_group() == 0x0017)
+
+def replay_hrr_server(c: Checker, vs: Vectors) -> None:
+    name = "sec5 server"
+    sh2 = vs.get("5|server|construct_a_ServerHello_handshake_message|ServerHello#2")
+    ent = cat(sh2[6:38], vs.get("5|server|create_an_ephemeral_P-256_key_pair|private_key#1"))
+    cfg = server_config(vs, "5", ent, [0x0017])
+    hrr = vs.get("5|server|construct_a_ServerHello_handshake_message|ServerHello#1")
+    # cookie: the extension 0x002c inside the HelloRetryRequest
+    ck = parse_hrr_cookie(hrr)
+    cfg.test_hrr_cookie = ck
+    cfg.tickets = 0
+    sv = new_server(cfg)
+    ok = sv.feed(vs.get("5|client|send_handshake_record|complete_record#1"))
+    if not ok:
+        print(name + " failed: " + sv.error_message())
+    c.check(name + " first hello ok", ok)
+    c.eq(name + " HelloRetryRequest", tohex(sv.take_output()), vs.hexof("5|server|send_handshake_record|complete_record#1"))
+    ok2 = sv.feed(vs.get("5|client|send_handshake_record|complete_record#2"))
+    if not ok2:
+        print(name + " failed: " + sv.error_message())
+    c.check(name + " second hello ok", ok2)
+    want = vs.hexof("5|server|send_handshake_record|complete_record#2") + vs.hexof("5|server|send_handshake_record|complete_record#3")
+    c.eq(name + " server flight", tohex(sv.take_output()), want)
+    c.check(name + " client Finished", sv.feed(vs.get("5|client|send_handshake_record|complete_record#3")))
+    c.check(name + " handshake complete", sv.is_handshake_complete())
+
+def parse_hrr_cookie(msg: list[int]) -> list[int]:
+    # msg = handshake header(4) version(2) random(32) sid(1+n) suite(2) comp(1) extlen(2) exts
+    pos = 4 + 2 + 32
+    pos = pos + 1 + msg[pos] + 2 + 1
+    pos = pos + 2
+    while pos + 4 <= len(msg):
+        t = msg[pos] * 256 + msg[pos + 1]
+        n = msg[pos + 2] * 256 + msg[pos + 3]
+        if t == 0x2c:
+            return msg[pos + 6:pos + 4 + n]
+        pos = pos + 4 + n
+    return []
+
+def psk_binder(c: Checker, vs: Vectors) -> None:
+    psk = vs.get("4|client|extract_secret_early|IKM#1")
+    early = extract("sha256", [], psk)
+    c.eq("sec4 early secret", tohex(early), vs.hexof("4|client|extract_secret_early|secret#1"))
+    bkey = derive_secret("sha256", early, "res binder", hash_bytes("sha256", []))
+    c.eq("sec4 binder key", tohex(bkey), vs.hexof("4|client|calculate_PSK_binder|PRK#1"))
+    prefix = vs.get("4|client|calculate_PSK_binder|ClientHello_prefix#1")
+    bh = hash_bytes("sha256", prefix)
+    c.eq("sec4 binder hash", tohex(bh), vs.hexof("4|client|calculate_PSK_binder|binder_hash#1"))
+    c.eq("sec4 binder", tohex(finished_verify_data("sha256", bkey, bh)), vs.hexof("4|client|calculate_PSK_binder|finished#1"))
+
+c = Checker()
+vs = Vectors()
+vs.load("tests/vectors/rfc8448.txt")
+replay_client(c, vs, "3", False)
+replay_server(c, vs, "3", False)
+replay_client(c, vs, "7", True)
+replay_server(c, vs, "7", True)
+replay_hrr_client(c, vs)
+replay_hrr_server(c, vs)
+psk_binder(c, vs)
+c.finish()

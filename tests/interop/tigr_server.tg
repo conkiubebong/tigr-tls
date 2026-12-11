@@ -1,0 +1,109 @@
+# Interop server: an echo server over TLS.
+#   tigr_server @tigr ADDR --cert CHAIN.pem --key KEY.pem --port-file FILE [--alpn a,b] [--count N]
+#       [--suites 1301,..] [--groups 1d,17] [--client-auth CA.pem] [--tickets N]
+import sys
+import fs
+from cli import cli_args, arg_value, arg_flag, split_csv, file_bytes
+from osenv import os_random, os_unix_ms
+from tigr_net import listen, err_name
+from tls_net import tls_accept, TlsConn
+from tls import ServerConfig, load_private_key_pem, suite_name
+from x509 import parse_certificates_pem
+
+def hexint(s: str) -> int:
+    v = 0
+    for ch in s:
+        o = ord(ch)
+        d = 0
+        if o >= 48 and o <= 57:
+            d = o - 48
+        else:
+            d = (o | 32) - 87
+        v = v * 16 + d
+    return v
+
+def build_cfg(args: list[str], ticket_key: list[int]) -> ServerConfig:
+    cfg = ServerConfig()
+    cfg.seed = os_random(48)
+    cfg.now_ms = os_unix_ms()
+    certs = parse_certificates_pem(file_bytes(arg_value(args, "--cert", "")))
+    chain: list[list[int]] = []
+    for x in certs:
+        chain.append(x.raw)
+    cfg.add_certificate(chain, load_private_key_pem(file_bytes(arg_value(args, "--key", ""))), certs[0])
+    cfg.alpn = split_csv(arg_value(args, "--alpn", ""))
+    sv = arg_value(args, "--suites", "")
+    if sv != "":
+        ss: list[int] = []
+        for p in split_csv(sv):
+            ss.append(hexint(p))
+        cfg.suites = ss
+    gv = arg_value(args, "--groups", "")
+    if gv != "":
+        gs: list[int] = []
+        for p in split_csv(gv):
+            gs.append(hexint(p))
+        cfg.groups = gs
+    ca = arg_value(args, "--client-auth", "")
+    if ca != "":
+        cfg.client_auth = True
+        cfg.client_roots = parse_certificates_pem(file_bytes(ca))
+    cfg.tickets = int(arg_value(args, "--tickets", "1"))
+    cfg.ticket_keys = [ticket_key]
+    return cfg
+
+def serve(t: TlsConn) -> int:
+    buf: list[u8] = []
+    i = 0
+    while i < 16384:
+        buf.append(u8(0))
+        i = i + 1
+    total = 0
+    while True:
+        n = t.read(buf, 0, 16384)
+        if n == 0:
+            print("SERVED clean bytes=" + str(total))
+            t.close_and_wait(1000)
+            return 0
+        if n < 0:
+            print("SERVED error " + t.error_text() + " bytes=" + str(total))
+            t.conn.close()
+            return 1
+        total = total + n
+        w = t.write(buf, 0, n)
+        if w < 0:
+            print("SERVED write error " + t.error_text())
+            t.conn.close()
+            return 1
+
+def main() -> int:
+    args = cli_args()
+    ln = listen(arg_value(args, "--addr", "127.0.0.1:0"), 16)
+    if ln.err < 0:
+        print("LISTEN FAIL " + err_name(ln.err))
+        return 1
+    port = ln.addr().port
+    fs.write_text(arg_value(args, "--port-file", "port.txt"), str(port))
+    print("LISTENING " + str(port))
+    ticket_key = os_random(32)
+    count = int(arg_value(args, "--count", "1"))
+    k = 0
+    while k < count:
+        ln.set_deadline(20000)
+        c = ln.accept()
+        if c.err < 0:
+            print("ACCEPT FAIL " + err_name(c.err))
+            return 1
+        cfg = build_cfg(args, ticket_key)
+        t = tls_accept(c, cfg, 8000)
+        if t.err < 0:
+            print("HSFAIL " + t.error_text())
+            c.close()
+        else:
+            print("OK suite=" + suite_name(t.tls.cipher_suite()) + " group=" + str(t.tls.key_exchange_group()) + " alpn=" + t.tls.alpn_protocol() + " sni=" + t.tls.server_name() + " resumed=" + str(t.tls.did_resume()) + " peercerts=" + str(len(t.tls.peer_certificates())))
+            serve(t)
+        k = k + 1
+    ln.close()
+    return 0
+
+sys.exit(main())

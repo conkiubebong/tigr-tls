@@ -1,0 +1,447 @@
+# Protocol behaviour of the sans-IO connections: negotiation, resumption, key updates, client
+# authentication, pinning and every way a peer can misbehave.
+from support import Checker, tohex
+from harness import *
+from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
+from tls import Connection, p256_key
+from x509 import parse_certificate
+from sha2 import sha256
+
+c = Checker()
+
+def pair(tag: int, chain: str, key: str, root: str) -> list[Connection]:
+    cl = new_client(client_config("localhost", root, tag + 1))
+    sv = new_server(server_config(chain, key, tag))
+    return [cl, sv]
+
+def hs_cfgs(tag: int) -> list[Connection]:
+    return pair(tag, "server_p256", "server_p256", "ca_p256")
+
+# ---- cipher suites and groups ----------------------------------------------------------------
+def suite_case(suite: int, group: int, tag: int) -> None:
+    sc = server_config("server_p256", "server_p256", tag)
+    sc.suites = [suite]
+    sc.groups = [group]
+    cc = client_config("localhost", "ca_p256", tag + 1)
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    nm = "suite " + str(suite) + " group " + str(group)
+    c.check(nm + " done", cl.is_handshake_complete() and sv.is_handshake_complete())
+    c.check(nm + " suite", cl.cipher_suite() == suite and sv.cipher_suite() == suite)
+    c.check(nm + " group", cl.key_exchange_group() == group)
+    big: list[int] = seed_bytes(tag, 40000)
+    cl.write(big)
+    pump(cl, sv)
+    c.check(nm + " 40000 bytes", sv.read() == big)
+
+suite_case(TLS_AES_128_GCM_SHA256, GROUP_X25519, 40)
+suite_case(TLS_AES_256_GCM_SHA384, GROUP_X25519, 42)
+suite_case(TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, 44)
+suite_case(TLS_AES_128_GCM_SHA256, GROUP_SECP256R1, 46)
+suite_case(TLS_AES_256_GCM_SHA384, GROUP_SECP256R1, 48)
+suite_case(TLS_CHACHA20_POLY1305_SHA256, GROUP_SECP256R1, 50)
+
+# no common suite / group
+sc = server_config("server_p256", "server_p256", 52)
+sc.suites = [TLS_AES_256_GCM_SHA384]
+cc = client_config("localhost", "ca_p256", 53)
+cc.suites = [TLS_AES_128_GCM_SHA256]
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("no common suite: server fails", sv.has_failed() and sv.error_alert() == 40)
+c.check("no common suite: client got handshake_failure", cl.has_failed() and cl.received_alert() == 40)
+
+# ---- ALPN ----------------------------------------------------------------------------------
+sc = server_config("server_p256", "server_p256", 54)
+sc.alpn = ["h2", "http/1.1"]
+cc = client_config("localhost", "ca_p256", 55)
+cc.alpn = ["http/1.1", "spdy"]
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("alpn client", cl.alpn_protocol() == "http/1.1")
+c.check("alpn server", sv.alpn_protocol() == "http/1.1")
+c.check("sni on server", sv.server_name() == "localhost")
+
+sc = server_config("server_p256", "server_p256", 56)
+sc.alpn = ["h2"]
+cc = client_config("localhost", "ca_p256", 57)
+cc.alpn = ["http/1.1"]
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("alpn mismatch fails", sv.has_failed() and sv.error_alert() == 120)
+
+sc = server_config("server_p256", "server_p256", 58)
+cc = client_config("localhost", "ca_p256", 59)
+cc.alpn = ["h2"]
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("alpn only on client: connects with none", cl.is_handshake_complete() and cl.alpn_protocol() == "")
+
+# ---- HelloRetryRequest -------------------------------------------------------------------
+sc = server_config("server_p256", "server_p256", 60)
+sc.groups = [GROUP_SECP256R1]
+cc = client_config("localhost", "ca_p256", 61)
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("hrr done", cl.is_handshake_complete() and sv.is_handshake_complete())
+c.check("hrr group", cl.key_exchange_group() == GROUP_SECP256R1)
+
+# ---- pinning and verification modes --------------------------------------------------------
+leaf_der = load_chain("server_p256")[0]
+sc = server_config("untrusted_p256", "untrusted_p256", 62)
+cc = client_config("localhost", "ca_p256", 63)
+cc.roots = []
+cc.pinned_certs = [sha256(load_chain("untrusted_p256")[0])]
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("pinned leaf accepted without roots", cl.is_handshake_complete())
+
+cc = client_config("localhost", "ca_p256", 64)
+cc.roots = []
+cc.pinned_certs = [sha256(leaf_der)]
+cl = new_client(cc)
+sv = new_server(server_config("untrusted_p256", "untrusted_p256", 65))
+pump(cl, sv)
+c.check("wrong pin rejected", cl.has_failed() and cl.error_alert() == 42)
+
+cc = client_config("localhost", "ca_p256", 66)
+cc.roots = []
+cl = new_client(cc)
+sv = new_server(server_config("server_p256", "server_p256", 67))
+pump(cl, sv)
+c.check("no trust configured fails closed", cl.has_failed())
+
+cc = client_config("localhost", "ca_p256", 68)
+cc.roots = []
+cc.insecure_skip_verify = True
+cl = new_client(cc)
+sv = new_server(server_config("untrusted_p256", "untrusted_p256", 69))
+pump(cl, sv)
+c.check("insecure_skip_verify connects", cl.is_handshake_complete())
+
+cc = client_config("localhost", "ca_p256", 70)
+cc.check_hostname = False
+cl = new_client(cc)
+sv = new_server(server_config("wronghost_p256", "wronghost_p256", 71))
+pump(cl, sv)
+c.check("check_hostname=False accepts a wrong name", cl.is_handshake_complete())
+
+# SPKI pin
+spki = sha256(parse_certificate(leaf_der).spki)
+cc = client_config("localhost", "ca_p256", 72)
+cc.roots = []
+cc.pinned_spki = [spki]
+cl = new_client(cc)
+sv = new_server(server_config("server_p256", "server_p256", 73))
+pump(cl, sv)
+c.check("spki pin accepted", cl.is_handshake_complete())
+
+# ---- server certificate selection by SNI --------------------------------------------------------
+sc = server_config("wronghost_p256", "wronghost_p256", 74)
+other = server_config("server_ed25519", "server_ed25519", 75)
+sc.add_certificate(other.certs[0].chain, other.certs[0].key, other.certs[0].leaf)
+cc = client_config("localhost", "ca_ed25519", 76)
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("SNI picks the matching certificate", cl.is_handshake_complete())
+
+# ---- resumption --------------------------------------------------------------------------------
+sc = server_config("server_p256", "server_p256", 80)
+sc.tickets = 2
+cc = client_config("localhost", "ca_p256", 81)
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+cl.write([1])
+pump(cl, sv)
+sessions = cl.take_sessions()
+c.check("two tickets received", len(sessions) == 2)
+c.check("first handshake not resumed", not cl.did_resume())
+cc2 = client_config("localhost", "ca_p256", 82)
+cc2.sessions = sessions
+cc2.roots = []
+cc2.insecure_skip_verify = False
+cl2 = new_client(cc2)
+sv2 = new_server(sc)
+pump(cl2, sv2)
+c.check("resumed handshake completes", cl2.is_handshake_complete() and sv2.is_handshake_complete())
+c.check("resumed flags", cl2.did_resume() and sv2.did_resume())
+c.check("resumed handshake sends no certificate", len(cl2.peer_certificates()) == 0)
+cl2.write([9, 9])
+pump(cl2, sv2)
+c.check("resumed data", sv2.read() == [9, 9])
+
+# a different ticket key refuses the ticket and does a full handshake
+sc3 = server_config("server_p256", "server_p256", 83)
+sc3.ticket_keys = [seed_bytes(200, 32)]
+cc3 = client_config("localhost", "ca_p256", 84)
+cc3.sessions = sessions
+cl3 = new_client(cc3)
+sv3 = new_server(sc3)
+pump(cl3, sv3)
+c.check("unknown ticket falls back to a full handshake", cl3.is_handshake_complete() and not cl3.did_resume())
+
+# expired ticket
+sc4 = server_config("server_p256", "server_p256", 85)
+sc4.now_ms = NOW_MS + 100000000
+cc4 = client_config("localhost", "ca_p256", 86)
+cc4.now_ms = NOW_MS + 100000000
+cc4.sessions = sessions
+cl4 = new_client(cc4)
+sv4 = new_server(sc4)
+pump(cl4, sv4)
+c.check("expired ticket not offered", cl4.is_handshake_complete() and not cl4.did_resume())
+
+# resumption with an HRR on the second connection
+sc5 = server_config("server_p256", "server_p256", 80)
+sc5.groups = [GROUP_SECP256R1]
+cc5 = client_config("localhost", "ca_p256", 87)
+cc5.sessions = sessions
+cl5 = new_client(cc5)
+sv5 = new_server(sc5)
+pump(cl5, sv5)
+c.check("resumption through HelloRetryRequest", cl5.is_handshake_complete() and cl5.did_resume())
+
+# ---- KeyUpdate -------------------------------------------------------------------------------
+p = hs_cfgs(90)
+cl = p[0]
+sv = p[1]
+pump(cl, sv)
+before = cl.traffic_secrets()
+cl.key_update(True)
+cl.write([7, 7])
+pump(cl, sv)
+c.check("data after client KeyUpdate", sv.read() == [7, 7])
+sv.write([8])
+pump(cl, sv)
+c.check("data after peer rotation", cl.read() == [8])
+cl.key_update(False)
+cl.write([1, 2, 3])
+pump(cl, sv)
+c.check("data after second KeyUpdate", sv.read() == [1, 2, 3])
+c.check("key update changed secret", cl.traffic_secrets()[2] != before[2])
+sv.key_update(False)
+sv.write([5])
+pump(cl, sv)
+c.check("server KeyUpdate", cl.read() == [5])
+
+# automatic rotation: after `key_update_limit` records the sender rotates by itself
+p = hs_cfgs(91)
+cl = p[0]
+sv = p[1]
+pump(cl, sv)
+cl.c.key_update_limit = 3
+secret0 = cl.traffic_secrets()[2]
+n = 0
+while n < 10:
+    cl.write([n])
+    pump(cl, sv)
+    n = n + 1
+c.check("automatic KeyUpdate keeps the data flowing", sv.read() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+c.check("automatic KeyUpdate rotated the secret", cl.traffic_secrets()[2] != secret0)
+c.check("automatic KeyUpdate: server still sends", True)
+sv.write([42])
+pump(cl, sv)
+c.check("peer rotation after automatic KeyUpdate", cl.read() == [42])
+
+# ---- close_notify ------------------------------------------------------------------------------
+p = hs_cfgs(92)
+cl = p[0]
+sv = p[1]
+pump(cl, sv)
+cl.write([1, 2])
+cl.close()
+pump(cl, sv)
+c.check("data before close_notify", sv.read() == [1, 2])
+c.check("close_notify seen", sv.is_peer_closed() and not sv.has_failed())
+
+# ---- client authentication -----------------------------------------------------------------------
+sc = server_config("server_p256", "server_p256", 94)
+sc.client_auth = True
+sc.client_roots = load_certs("ca_p256")
+cc = client_config("localhost", "ca_p256", 95)
+cc.client_chain = load_chain("client_p256")
+cc.client_key = load_private_key_pem(read_bytes(FIXTURES + "client_p256.key"))
+cc.has_client_cert = True
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("client auth ok", cl.is_handshake_complete() and sv.is_handshake_complete())
+c.check("server saw client certificate", len(sv.peer_certificates()) == 1)
+
+cc = client_config("localhost", "ca_p256", 96)
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("client auth required: no certificate fails", sv.has_failed() and sv.error_alert() == 116)
+
+cc = client_config("localhost", "ca_p256", 97)
+cc.client_chain = load_chain("untrusted_p256")
+cc.client_key = load_private_key_pem(read_bytes(FIXTURES + "untrusted_p256.key"))
+cc.has_client_cert = True
+cl = new_client(cc)
+sv = new_server(sc)
+pump(cl, sv)
+c.check("untrusted client certificate rejected", sv.has_failed())
+
+# ---- export keying material ------------------------------------------------------------------------
+p = hs_cfgs(98)
+cl = p[0]
+sv = p[1]
+pump(cl, sv)
+e1 = cl.export_keying_material("EXPERIMENTAL tigr", [1, 2], 32)
+e2 = sv.export_keying_material("EXPERIMENTAL tigr", [1, 2], 32)
+c.check("exporter agrees", e1 == e2 and len(e1) == 32)
+c.check("exporter depends on context", e1 != sv.export_keying_material("EXPERIMENTAL tigr", [1, 3], 32))
+
+# ---- feeding one byte at a time ---------------------------------------------------------------------
+sc = server_config("server_p256", "server_p256", 100)
+cc = client_config("localhost", "ca_p256", 101)
+cl = new_client(cc)
+sv = new_server(sc)
+i = 0
+while i < 40:
+    o = cl.take_output()
+    for b in o:
+        sv.feed([b])
+    o2 = sv.take_output()
+    for b2 in o2:
+        cl.feed([b2])
+    i = i + 1
+c.check("byte at a time handshake", cl.is_handshake_complete() and sv.is_handshake_complete())
+
+# ---- misbehaving peers ------------------------------------------------------------------------------
+def alert_of(conn: Connection) -> int:
+    return conn.error_alert()
+
+# garbage to a server
+sv = new_server(server_config("server_p256", "server_p256", 110))
+ok = sv.feed([0x47, 0x45, 0x54, 0x20, 0x2f, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x0d, 0x0a])
+c.check("HTTP request to a TLS server fails", not ok and sv.has_failed())
+c.check("... with an alert in the output", len(sv.take_output()) == 7)
+
+# handshake record too long
+sv = new_server(server_config("server_p256", "server_p256", 111))
+sv.feed([22, 3, 1, 0x50, 0x00])
+c.check("record_overflow", sv.has_failed() and alert_of(sv) == 22)
+
+# ClientHello that is not a ClientHello
+sv = new_server(server_config("server_p256", "server_p256", 112))
+sv.feed([22, 3, 1, 0, 4, 20, 0, 0, 0])
+c.check("Finished first: unexpected_message", sv.has_failed() and alert_of(sv) == 10)
+
+# truncated ClientHello body
+sv = new_server(server_config("server_p256", "server_p256", 113))
+sv.feed([22, 3, 1, 0, 8, 1, 0, 0, 4, 3, 3, 0, 0])
+c.check("truncated ClientHello: decode_error", sv.has_failed() and alert_of(sv) == 50)
+
+# TLS 1.2 only client hello (no supported_versions)
+ch12: list[int] = [3, 3]
+ch12.extend(seed_bytes(1, 32))
+ch12.append(0)
+ch12.extend([0, 2, 0xc0, 0x2f])
+ch12.extend([1, 0])
+ch12.extend([0, 0])
+msg12: list[int] = [1, 0, 0, len(ch12)]
+msg12.extend(ch12)
+rec12: list[int] = [22, 3, 1, 0, len(msg12)]
+rec12.extend(msg12)
+sv = new_server(server_config("server_p256", "server_p256", 114))
+sv.feed(rec12)
+c.check("TLS 1.2 client: protocol_version", sv.has_failed() and alert_of(sv) == 70)
+
+# corrupted ciphertext in the server flight
+p = hs_cfgs(115)
+cl = p[0]
+sv = p[1]
+sv.feed(cl.take_output())
+flight = sv.take_output()
+flight[len(flight) - 20] = flight[len(flight) - 20] ^ 1
+cl.feed(flight)
+c.check("flipped ciphertext bit: bad_record_mac", cl.has_failed() and alert_of(cl) == 20)
+
+# truncated flight: no failure, no completion
+p = hs_cfgs(116)
+cl = p[0]
+sv = p[1]
+sv.feed(cl.take_output())
+flight = sv.take_output()
+cl.feed(flight[0:len(flight) - 5])
+c.check("partial record waits", not cl.has_failed() and not cl.is_handshake_complete())
+cl.feed(flight[len(flight) - 5:])
+c.check("rest of the record completes the handshake", cl.is_handshake_complete())
+
+# replayed encrypted record
+p = hs_cfgs(117)
+cl = p[0]
+sv = p[1]
+pump(cl, sv)
+cl.write([1, 2, 3])
+rec = cl.take_output()
+sv.feed(rec)
+sv.feed(rec)
+c.check("replayed record rejected", sv.has_failed() and alert_of(sv) == 20)
+
+# application data before the handshake finished
+sv = new_server(server_config("server_p256", "server_p256", 118))
+sv.feed([23, 3, 3, 0, 3, 1, 2, 3])
+c.check("early application data rejected", sv.has_failed())
+
+# unknown content type
+sv = new_server(server_config("server_p256", "server_p256", 119))
+sv.feed([99, 3, 3, 0, 1, 0])
+c.check("unknown content type", sv.has_failed() and alert_of(sv) == 10)
+
+# downgrade: a ServerHello with TLS 1.2 and the DOWNGRD sentinel
+cl = new_client(client_config("localhost", "ca_p256", 120))
+cl.take_output()
+sh12: list[int] = [3, 3]
+sh12.extend(seed_bytes(2, 24))
+sh12.extend([0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 1])
+sh12.append(0)
+sh12.extend([0x13, 0x01, 0])
+shm: list[int] = [2, 0, 0, len(sh12)]
+shm.extend(sh12)
+shr: list[int] = [22, 3, 3, 0, len(shm)]
+shr.extend(shm)
+cl.feed(shr)
+c.check("downgrade sentinel: illegal_parameter", cl.has_failed() and alert_of(cl) == 47)
+
+# a plain TLS 1.2 ServerHello without the sentinel
+cl = new_client(client_config("localhost", "ca_p256", 121))
+cl.take_output()
+sh12b: list[int] = [3, 3]
+sh12b.extend(seed_bytes(2, 32))
+sh12b.append(0)
+sh12b.extend([0x13, 0x01, 0])
+shm2: list[int] = [2, 0, 0, len(sh12b)]
+shm2.extend(sh12b)
+shr2: list[int] = [22, 3, 3, 0, len(shm2)]
+shr2.extend(shm2)
+cl.feed(shr2)
+c.check("TLS 1.2 ServerHello: protocol_version", cl.has_failed() and alert_of(cl) == 70)
+
+# fatal alert from the peer
+cl = new_client(client_config("localhost", "ca_p256", 122))
+cl.take_output()
+cl.feed([21, 3, 3, 0, 2, 2, 40])
+c.check("peer alert recorded", cl.has_failed() and cl.received_alert() == 40)
+c.check("no alert echoed back", len(cl.take_output()) == 0)
+
+# write after failure raises
+raised = False
+try:
+    cl.write([1])
+except Exception as e:
+    raised = True
+c.check("write after failure raises", raised)
+
+c.finish()

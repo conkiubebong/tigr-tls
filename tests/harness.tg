@@ -1,0 +1,60 @@
+# Helpers shared by the in-process tests: fixtures, a deterministic seed and a byte pump.
+import fs
+from tls import ClientConfig, ServerConfig, Connection, new_client, new_server, load_private_key_pem
+from x509 import Certificate, parse_certificate, parse_certificates_pem
+from pem import decode_all
+
+FIXTURES: str = "work/fixtures/"
+NOW_MS: int = 1797033600000
+
+def seed_bytes(tag: int, n: int) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < n:
+        out.append((tag * 37 + i * 11 + (i >> 3) * 5 + 3) & 255)
+        i = i + 1
+    return out
+
+def read_bytes(path: str) -> list[int]:
+    return fs.read_bytes(path)
+
+def load_chain(name: str) -> list[list[int]]:
+    out: list[list[int]] = []
+    for b in decode_all(read_bytes(FIXTURES + name + ".pem")):
+        out.append(b.data)
+    return out
+
+def load_certs(name: str) -> list[Certificate]:
+    return parse_certificates_pem(read_bytes(FIXTURES + name + ".pem"))
+
+def server_config(chain: str, key: str, tag: int) -> ServerConfig:
+    cfg = ServerConfig()
+    cfg.seed = seed_bytes(tag, 48)
+    cfg.now_ms = NOW_MS
+    ders = load_chain(chain)
+    cfg.add_certificate(ders, load_private_key_pem(read_bytes(FIXTURES + key + ".key")), parse_certificate(ders[0]))
+    cfg.ticket_keys = [seed_bytes(tag + 100, 32)]
+    return cfg
+
+def client_config(host: str, root: str, tag: int) -> ClientConfig:
+    cfg = ClientConfig(host)
+    cfg.seed = seed_bytes(tag, 48)
+    cfg.now_ms = NOW_MS
+    cfg.roots = load_certs(root)
+    return cfg
+
+def pump(a: Connection, b: Connection) -> None:
+    i = 0
+    while i < 12:
+        moved = False
+        o = a.take_output()
+        if len(o) > 0:
+            b.feed(o)
+            moved = True
+        o2 = b.take_output()
+        if len(o2) > 0:
+            a.feed(o2)
+            moved = True
+        if not moved:
+            return
+        i = i + 1

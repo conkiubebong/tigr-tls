@@ -1,0 +1,430 @@
+"""Handshake message encoding and parsing (RFC 8446 section 4)."""
+
+from ._wire import TlsError, Reader, put_u8, put_u16, put_u24, put_u32, put_vec8, put_vec16, put_vec24, ascii_bytes, ascii_text
+from ._wire import ALERT_DECODE_ERROR, ALERT_ILLEGAL_PARAMETER, ALERT_UNEXPECTED_MESSAGE, ALERT_MISSING_EXTENSION
+
+HT_CLIENT_HELLO: int = 1
+HT_SERVER_HELLO: int = 2
+HT_NEW_SESSION_TICKET: int = 4
+HT_END_OF_EARLY_DATA: int = 5
+HT_ENCRYPTED_EXTENSIONS: int = 8
+HT_CERTIFICATE: int = 11
+HT_CERTIFICATE_REQUEST: int = 13
+HT_CERTIFICATE_VERIFY: int = 15
+HT_FINISHED: int = 20
+HT_KEY_UPDATE: int = 24
+HT_MESSAGE_HASH: int = 254
+
+EXT_SERVER_NAME: int = 0
+EXT_STATUS_REQUEST: int = 5
+EXT_SUPPORTED_GROUPS: int = 10
+EXT_SIGNATURE_ALGORITHMS: int = 13
+EXT_ALPN: int = 16
+EXT_PRE_SHARED_KEY: int = 41
+EXT_EARLY_DATA: int = 42
+EXT_SUPPORTED_VERSIONS: int = 43
+EXT_COOKIE: int = 44
+EXT_PSK_KEY_EXCHANGE_MODES: int = 45
+EXT_CERTIFICATE_AUTHORITIES: int = 47
+EXT_POST_HANDSHAKE_AUTH: int = 49
+EXT_SIGNATURE_ALGORITHMS_CERT: int = 50
+EXT_KEY_SHARE: int = 51
+
+GROUP_SECP256R1: int = 0x0017
+GROUP_X25519: int = 0x001d
+
+SIG_ECDSA_SECP256R1_SHA256: int = 0x0403
+SIG_ED25519: int = 0x0807
+
+PSK_DHE_KE: int = 1
+
+VERSION_TLS13: int = 0x0304
+VERSION_TLS12: int = 0x0303
+
+def hrr_random() -> list[int]:
+    return [0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]
+
+def downgrade_tls12_tail() -> list[int]:
+    return [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]
+
+def downgrade_tls11_tail() -> list[int]:
+    return [0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00]
+
+def handshake_message(htype: int, body: list[int]) -> list[int]:
+    out: list[int] = []
+    put_u8(out, htype)
+    put_u24(out, len(body))
+    out.extend(body)
+    return out
+
+def extension(etype: int, body: list[int]) -> list[int]:
+    out: list[int] = []
+    put_u16(out, etype)
+    put_vec16(out, body)
+    return out
+
+class Ext:
+    def __init__(self, etype: int, data: list[int]):
+        self.etype = etype
+        self.data = data
+
+def parse_extensions(r: Reader, allow_duplicates: bool) -> list[Ext]:
+    """Parse a vec16 of extensions. Duplicate types are illegal_parameter."""
+    out: list[Ext] = []
+    sub: Reader = r.sub16()
+    while not sub.at_end():
+        t: int = sub.u16()
+        d: list[int] = sub.vec16()
+        if not allow_duplicates:
+            for e in out:
+                if e.etype == t:
+                    raise TlsError(ALERT_ILLEGAL_PARAMETER, "duplicate extension " + str(t))
+        out.append(Ext(t, d))
+    return out
+
+def find_ext(exts: list[Ext], etype: int) -> int:
+    i = 0
+    n: int = len(exts)
+    while i < n:
+        if exts[i].etype == etype:
+            return i
+        i = i + 1
+    return -1
+
+class PskIdentity:
+    def __init__(self, identity: list[int], obfuscated_age: int):
+        self.identity = identity
+        self.obfuscated_age = obfuscated_age
+
+class KeyShareEntry:
+    def __init__(self, group: int, key: list[int]):
+        self.group = group
+        self.key = key
+
+class ClientHello:
+    """Parsed ClientHello (the body of the handshake message, without its 4-byte header)."""
+    def __init__(self):
+        self.legacy_version = 0
+        self.random: list[int] = []
+        self.session_id: list[int] = []
+        self.suites: list[int] = []
+        self.compression: list[int] = []
+        self.exts: list[Ext] = []
+        self.versions: list[int] = []
+        self.groups: list[int] = []
+        self.sig_algs: list[int] = []
+        self.key_shares: list[KeyShareEntry] = []
+        self.server_name = ""
+        self.has_server_name = False
+        self.alpn: list[str] = []
+        self.psk_modes: list[int] = []
+        self.psk_identities: list[PskIdentity] = []
+        self.psk_binders: list[list[int]] = []
+        self.has_psk = False
+        self.cookie: list[int] = []
+        self.has_cookie = False
+        self.early_data = False
+        self.binders_len = 0
+        self.ext_order: list[int] = []
+
+def parse_client_hello(body: list[int]) -> ClientHello:
+    ch: ClientHello = ClientHello()
+    r: Reader = Reader(body, 0, len(body))
+    ch.legacy_version = r.u16()
+    ch.random = r.bytes(32)
+    ch.session_id = r.vec8()
+    if len(ch.session_id) > 32:
+        raise TlsError(ALERT_DECODE_ERROR, "session id too long")
+    sr: Reader = r.sub16()
+    if sr.remaining() < 2 or sr.remaining() % 2 != 0:
+        raise TlsError(ALERT_DECODE_ERROR, "bad cipher suite list")
+    while not sr.at_end():
+        ch.suites.append(sr.u16())
+    ch.compression = r.vec8()
+    if len(ch.compression) < 1:
+        raise TlsError(ALERT_DECODE_ERROR, "empty compression list")
+    if r.at_end():
+        return ch
+    ch.exts = parse_extensions(r, False)
+    r.finish()
+    for e in ch.exts:
+        ch.ext_order.append(e.etype)
+        d: Reader = Reader(e.data, 0, len(e.data))
+        if e.etype == EXT_SUPPORTED_VERSIONS:
+            vr: Reader = d.sub8()
+            if vr.remaining() < 2 or vr.remaining() % 2 != 0:
+                raise TlsError(ALERT_DECODE_ERROR, "bad supported_versions")
+            while not vr.at_end():
+                ch.versions.append(vr.u16())
+            d.finish()
+        elif e.etype == EXT_SUPPORTED_GROUPS:
+            gr: Reader = d.sub16()
+            if gr.remaining() % 2 != 0:
+                raise TlsError(ALERT_DECODE_ERROR, "bad supported_groups")
+            while not gr.at_end():
+                ch.groups.append(gr.u16())
+            d.finish()
+        elif e.etype == EXT_SIGNATURE_ALGORITHMS:
+            ar: Reader = d.sub16()
+            if ar.remaining() < 2 or ar.remaining() % 2 != 0:
+                raise TlsError(ALERT_DECODE_ERROR, "bad signature_algorithms")
+            while not ar.at_end():
+                ch.sig_algs.append(ar.u16())
+            d.finish()
+        elif e.etype == EXT_KEY_SHARE:
+            kr: Reader = d.sub16()
+            while not kr.at_end():
+                g: int = kr.u16()
+                k: list[int] = kr.vec16()
+                for prev in ch.key_shares:
+                    if prev.group == g:
+                        raise TlsError(ALERT_ILLEGAL_PARAMETER, "duplicate key share group")
+                ch.key_shares.append(KeyShareEntry(g, k))
+            d.finish()
+        elif e.etype == EXT_SERVER_NAME:
+            lr: Reader = d.sub16()
+            while not lr.at_end():
+                nt: int = lr.u8()
+                nm: list[int] = lr.vec16()
+                if nt == 0 and not ch.has_server_name:
+                    ch.server_name = ascii_text(nm)
+                    ch.has_server_name = True
+            d.finish()
+        elif e.etype == EXT_ALPN:
+            pr: Reader = d.sub16()
+            if pr.remaining() < 2:
+                raise TlsError(ALERT_DECODE_ERROR, "empty ALPN list")
+            while not pr.at_end():
+                p: list[int] = pr.vec8()
+                if len(p) == 0:
+                    raise TlsError(ALERT_DECODE_ERROR, "empty ALPN protocol")
+                ch.alpn.append(ascii_text(p))
+            d.finish()
+        elif e.etype == EXT_PSK_KEY_EXCHANGE_MODES:
+            ch.psk_modes = d.vec8()
+            d.finish()
+        elif e.etype == EXT_PRE_SHARED_KEY:
+            ch.has_psk = True
+            ir: Reader = d.sub16()
+            while not ir.at_end():
+                ident: list[int] = ir.vec16()
+                age: int = ir.u32()
+                ch.psk_identities.append(PskIdentity(ident, age))
+            br: Reader = d.sub16()
+            ch.binders_len = 2 + br.remaining()
+            while not br.at_end():
+                ch.psk_binders.append(br.vec8())
+            d.finish()
+            if len(ch.psk_identities) == 0 or len(ch.psk_identities) != len(ch.psk_binders):
+                raise TlsError(ALERT_ILLEGAL_PARAMETER, "PSK identities and binders do not match")
+        elif e.etype == EXT_COOKIE:
+            ch.cookie = d.vec16()
+            ch.has_cookie = True
+            d.finish()
+        elif e.etype == EXT_EARLY_DATA:
+            ch.early_data = True
+    if ch.has_psk and ch.ext_order[len(ch.ext_order) - 1] != EXT_PRE_SHARED_KEY:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "pre_shared_key must be the last extension")
+    return ch
+
+class ServerHelloMsg:
+    """Parsed ServerHello or HelloRetryRequest."""
+    def __init__(self):
+        self.legacy_version = 0
+        self.random: list[int] = []
+        self.session_id: list[int] = []
+        self.suite = 0
+        self.compression = 0
+        self.exts: list[Ext] = []
+        self.is_hrr = False
+        self.version = 0
+        self.group = 0
+        self.key_exchange: list[int] = []
+        self.has_key_share = False
+        self.psk_identity = -1
+        self.cookie: list[int] = []
+        self.has_cookie = False
+
+def parse_server_hello(body: list[int]) -> ServerHelloMsg:
+    sh: ServerHelloMsg = ServerHelloMsg()
+    r: Reader = Reader(body, 0, len(body))
+    sh.legacy_version = r.u16()
+    sh.random = r.bytes(32)
+    sh.session_id = r.vec8()
+    if len(sh.session_id) > 32:
+        raise TlsError(ALERT_DECODE_ERROR, "session id too long")
+    sh.suite = r.u16()
+    sh.compression = r.u8()
+    if r.at_end():
+        return sh
+    sh.exts = parse_extensions(r, False)
+    r.finish()
+    if sh.random == hrr_random():
+        sh.is_hrr = True
+    for e in sh.exts:
+        d: Reader = Reader(e.data, 0, len(e.data))
+        if e.etype == EXT_SUPPORTED_VERSIONS:
+            sh.version = d.u16()
+            d.finish()
+        elif e.etype == EXT_KEY_SHARE:
+            sh.has_key_share = True
+            sh.group = d.u16()
+            if not sh.is_hrr:
+                sh.key_exchange = d.vec16()
+            d.finish()
+        elif e.etype == EXT_PRE_SHARED_KEY:
+            sh.psk_identity = d.u16()
+            d.finish()
+        elif e.etype == EXT_COOKIE:
+            sh.cookie = d.vec16()
+            sh.has_cookie = True
+            d.finish()
+    return sh
+
+def parse_encrypted_extensions(body: list[int]) -> list[Ext]:
+    r: Reader = Reader(body, 0, len(body))
+    exts: list[Ext] = parse_extensions(r, False)
+    r.finish()
+    return exts
+
+class CertEntry:
+    def __init__(self, der: list[int], exts: list[Ext]):
+        self.der = der
+        self.exts = exts
+
+class CertificateMsg:
+    def __init__(self):
+        self.context: list[int] = []
+        self.entries: list[CertEntry] = []
+
+def parse_certificate_msg(body: list[int]) -> CertificateMsg:
+    m: CertificateMsg = CertificateMsg()
+    r: Reader = Reader(body, 0, len(body))
+    m.context = r.vec8()
+    lr: Reader = r.sub24()
+    r.finish()
+    while not lr.at_end():
+        der: list[int] = lr.vec24()
+        exts: list[Ext] = parse_extensions(lr, False)
+        m.entries.append(CertEntry(der, exts))
+    return m
+
+def build_certificate(context: list[int], chain: list[list[int]]) -> list[int]:
+    entries: list[int] = []
+    for der in chain:
+        put_vec24(entries, der)
+        put_u16(entries, 0)
+    body: list[int] = []
+    put_vec8(body, context)
+    put_vec24(body, entries)
+    return handshake_message(HT_CERTIFICATE, body)
+
+class CertificateVerifyMsg:
+    def __init__(self, scheme: int, signature: list[int]):
+        self.scheme = scheme
+        self.signature = signature
+
+def parse_certificate_verify(body: list[int]) -> CertificateVerifyMsg:
+    r: Reader = Reader(body, 0, len(body))
+    scheme: int = r.u16()
+    sig: list[int] = r.vec16()
+    r.finish()
+    return CertificateVerifyMsg(scheme, sig)
+
+def build_certificate_verify(scheme: int, signature: list[int]) -> list[int]:
+    body: list[int] = []
+    put_u16(body, scheme)
+    put_vec16(body, signature)
+    return handshake_message(HT_CERTIFICATE_VERIFY, body)
+
+class CertificateRequestMsg:
+    def __init__(self):
+        self.context: list[int] = []
+        self.sig_algs: list[int] = []
+
+def parse_certificate_request(body: list[int]) -> CertificateRequestMsg:
+    m: CertificateRequestMsg = CertificateRequestMsg()
+    r: Reader = Reader(body, 0, len(body))
+    m.context = r.vec8()
+    exts: list[Ext] = parse_extensions(r, False)
+    r.finish()
+    i: int = find_ext(exts, EXT_SIGNATURE_ALGORITHMS)
+    if i < 0:
+        raise TlsError(ALERT_MISSING_EXTENSION, "CertificateRequest without signature_algorithms")
+    d: Reader = Reader(exts[i].data, 0, len(exts[i].data))
+    ar: Reader = d.sub16()
+    while not ar.at_end():
+        m.sig_algs.append(ar.u16())
+    return m
+
+class NewSessionTicketMsg:
+    def __init__(self):
+        self.lifetime = 0
+        self.age_add = 0
+        self.nonce: list[int] = []
+        self.ticket: list[int] = []
+        self.max_early_data = 0
+
+def parse_new_session_ticket(body: list[int]) -> NewSessionTicketMsg:
+    m: NewSessionTicketMsg = NewSessionTicketMsg()
+    r: Reader = Reader(body, 0, len(body))
+    m.lifetime = r.u32()
+    m.age_add = r.u32()
+    m.nonce = r.vec8()
+    m.ticket = r.vec16()
+    if len(m.ticket) == 0:
+        raise TlsError(ALERT_DECODE_ERROR, "empty ticket")
+    exts: list[Ext] = parse_extensions(r, False)
+    r.finish()
+    i: int = find_ext(exts, EXT_EARLY_DATA)
+    if i >= 0:
+        d: Reader = Reader(exts[i].data, 0, len(exts[i].data))
+        m.max_early_data = d.u32()
+        d.finish()
+    return m
+
+def build_new_session_ticket(lifetime: int, age_add: int, nonce: list[int], ticket: list[int], ext_raw: list[int]) -> list[int]:
+    body: list[int] = []
+    put_u32(body, lifetime)
+    put_u32(body, age_add)
+    put_vec8(body, nonce)
+    put_vec16(body, ticket)
+    put_vec16(body, ext_raw)
+    return handshake_message(HT_NEW_SESSION_TICKET, body)
+
+def build_key_update(request: bool) -> list[int]:
+    v: int = 0
+    if request:
+        v = 1
+    return handshake_message(HT_KEY_UPDATE, [v])
+
+def build_finished(verify_data: list[int]) -> list[int]:
+    return handshake_message(HT_FINISHED, verify_data)
+
+def alpn_extension(protocols: list[str]) -> list[int]:
+    inner: list[int] = []
+    for p in protocols:
+        put_vec8(inner, ascii_bytes(p))
+    body: list[int] = []
+    put_vec16(body, inner)
+    return extension(EXT_ALPN, body)
+
+def key_share_entry(group: int, key: list[int]) -> list[int]:
+    out: list[int] = []
+    put_u16(out, group)
+    put_vec16(out, key)
+    return out
+
+def certificate_verify_content(is_server: bool, transcript_hash: list[int]) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < 64:
+        out.append(32)
+        i = i + 1
+    if is_server:
+        out.extend(ascii_bytes("TLS 1.3, server CertificateVerify"))
+    else:
+        out.extend(ascii_bytes("TLS 1.3, client CertificateVerify"))
+    out.append(0)
+    out.extend(transcript_hash)
+    return out

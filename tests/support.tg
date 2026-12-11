@@ -1,0 +1,79 @@
+# Shared helpers for the tests: hex codec, a check counter, vector files.
+import fs
+
+HEXCH: str = "0123456789abcdef"
+
+def hex_val(c: str) -> int:
+    o = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 87
+    if o >= 65 and o <= 70:
+        return o - 55
+    raise ValueError("bad hex digit")
+
+def unhex(s: str) -> list[int]:
+    out: list[int] = []
+    i = 0
+    n = len(s)
+    while i + 1 < n:
+        out.append(hex_val(s[i]) * 16 + hex_val(s[i + 1]))
+        i = i + 2
+    return out
+
+def tohex(b: list[int]) -> str:
+    out: list[str] = []
+    for x in b:
+        out.append(HEXCH[x >> 4])
+        out.append(HEXCH[x & 15])
+    return "".join(out)
+
+def ascii_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+def repeat_byte(v: int, n: int) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < n:
+        out.append(v)
+        i = i + 1
+    return out
+
+class Checker:
+    passed: int
+    failed: int
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+    def check(self, name: str, ok: bool) -> None:
+        if ok:
+            self.passed = self.passed + 1
+        else:
+            self.failed = self.failed + 1
+            print("FAIL " + name)
+    def eq(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed = self.passed + 1
+        else:
+            self.failed = self.failed + 1
+            print("FAIL " + name + "\n  got  " + got + "\n  want " + want)
+    def finish(self) -> int:
+        print("passed " + str(self.passed) + " failed " + str(self.failed))
+        if self.failed > 0:
+            print("RESULT: FAIL")
+            return 1
+        print("RESULT: OK")
+        return 0
+
+def read_lines(path: str) -> list[str]:
+    text = fs.read_text(path)
+    out: list[str] = []
+    for line in text.split("\n"):
+        t = line.replace("\r", "")
+        if len(t) > 0:
+            out.append(t)
+    return out

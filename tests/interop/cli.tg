@@ -1,0 +1,39 @@
+# Small helpers for the interop programs: argument access and file loading.
+import sys
+import fs
+
+def cli_args() -> list[str]:
+    """Arguments after the marker "@tigr" (the layout of sys.argv differs per operating system)."""
+    out: list[str] = []
+    seen = False
+    for a in sys.argv:
+        if seen:
+            out.append(a)
+        elif a == "@tigr":
+            seen = True
+    return out
+
+def arg_value(args: list[str], name: str, default: str) -> str:
+    i = 0
+    while i + 1 < len(args):
+        if args[i] == name:
+            return args[i + 1]
+        i = i + 1
+    return default
+
+def arg_flag(args: list[str], name: str) -> bool:
+    for a in args:
+        if a == name:
+            return True
+    return False
+
+def split_csv(s: str) -> list[str]:
+    out: list[str] = []
+    if s == "":
+        return out
+    for p in s.split(","):
+        out.append(p)
+    return out
+
+def file_bytes(path: str) -> list[int]:
+    return fs.read_bytes(path)

@@ -1,0 +1,108 @@
+# Performance of the sans-IO engine (no sockets): full and resumed handshakes and record throughput.
+# Build natively and run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/interop/build.ps1 -Source tests/bench_tls.tg
+from harness import *
+from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
+from tigr_net import now_ms
+from aead import new_aead
+
+def handshake(chain: str, key: str, root: str, suite: int, group: int, tag: int) -> int:
+    sc = server_config(chain, key, tag)
+    sc.suites = [suite]
+    sc.groups = [group]
+    cc = client_config("localhost", root, tag + 1)
+    cc.suites = [suite]
+    cc.groups = [group]
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    if not cl.is_handshake_complete() or not sv.is_handshake_complete():
+        print("handshake failed: " + cl.error_message() + " / " + sv.error_message())
+        return 0
+    return 1
+
+def time_handshakes(label: str, chain: str, key: str, root: str, suite: int, group: int, n: int) -> None:
+    t0 = now_ms()
+    i = 0
+    while i < n:
+        handshake(chain, key, root, suite, group, 10 + i)
+        i = i + 1
+    t1 = now_ms()
+    per = (t1 - t0) * 10 // n
+    print("handshake | " + label + " | " + str(per // 10) + "." + str(per % 10) + " ms (client and server)")
+
+def time_resumed(n: int) -> None:
+    sc = server_config("server_p256", "server_p256", 300)
+    cc = client_config("localhost", "ca_p256", 301)
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    sessions = cl.take_sessions()
+    t0 = now_ms()
+    i = 0
+    while i < n:
+        cc2 = client_config("localhost", "ca_p256", 400 + i)
+        cc2.sessions = sessions
+        cl2 = new_client(cc2)
+        sv2 = new_server(server_config("server_p256", "server_p256", 300))
+        pump(cl2, sv2)
+        if not cl2.did_resume():
+            print("not resumed")
+        i = i + 1
+    t1 = now_ms()
+    per = (t1 - t0) * 10 // n
+    print("handshake | resumed, X25519, ChaCha20-Poly1305 | " + str(per // 10) + "." + str(per % 10) + " ms (client and server)")
+
+def throughput(label: str, suite: int, mib: int) -> None:
+    sc = server_config("server_p256", "server_p256", 500)
+    sc.suites = [suite]
+    cc = client_config("localhost", "ca_p256", 501)
+    cc.suites = [suite]
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    chunk: list[int] = seed_bytes(7, 16384)
+    total = mib * 1024 * 1024
+    sent = 0
+    got = 0
+    t0 = now_ms()
+    while sent < total:
+        cl.write(chunk)
+        sent = sent + len(chunk)
+        sv.feed(cl.take_output())
+        got = got + len(sv.read())
+    t1 = now_ms()
+    ms = t1 - t0
+    if ms == 0:
+        ms = 1
+    mbs10 = got * 10 // (ms * 1000) * 1000 // 1000
+    rate = got * 1000 // ms
+    print("record | " + label + " | " + str(rate // 1000000) + "." + str((rate // 100000) % 10) + " MB/s (seal + open, " + str(got // 1048576) + " MiB)")
+
+def aead_alone(name: str, mib: int) -> None:
+    a = new_aead(name, seed_bytes(1, 32))
+    chunk: list[int] = seed_bytes(7, 16384)
+    nonce: list[int] = seed_bytes(2, 12)
+    total = mib * 1024 * 1024
+    done = 0
+    t0 = now_ms()
+    while done < total:
+        sealed = a.seal(nonce, chunk, [23, 3, 3, 64, 16])
+        r = a.try_open(nonce, sealed, [23, 3, 3, 64, 16])
+        done = done + len(chunk)
+    ms = now_ms() - t0
+    if ms == 0:
+        ms = 1
+    rate = done * 1000 // ms
+    print("aead alone | " + name + " | " + str(rate // 1000000) + "." + str((rate // 100000) % 10) + " MB/s (seal + open, 16 KiB records)")
+
+aead_alone("chacha20-poly1305", 4)
+aead_alone("aes-256-gcm", 2)
+time_handshakes("P-256 certificate, X25519, ChaCha20-Poly1305", "server_p256", "server_p256", "ca_p256", TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, 6)
+time_handshakes("P-256 certificate, X25519, AES-128-GCM", "server_p256", "server_p256", "ca_p256", TLS_AES_128_GCM_SHA256, GROUP_X25519, 6)
+time_handshakes("P-256 certificate, P-256 key exchange, ChaCha20-Poly1305", "server_p256", "server_p256", "ca_p256", TLS_CHACHA20_POLY1305_SHA256, GROUP_SECP256R1, 6)
+time_handshakes("Ed25519 certificate, X25519, ChaCha20-Poly1305", "server_ed25519", "server_ed25519", "ca_ed25519", TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, 6)
+time_handshakes("P-256 3-level chain, X25519, ChaCha20-Poly1305", "chain_p256", "chain_leaf_p256", "ca_p256", TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, 6)
+time_resumed(6)
+throughput("ChaCha20-Poly1305", TLS_CHACHA20_POLY1305_SHA256, 4)
+throughput("AES-128-GCM", TLS_AES_128_GCM_SHA256, 2)
+throughput("AES-256-GCM", TLS_AES_256_GCM_SHA384, 2)

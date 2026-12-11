@@ -1,0 +1,255 @@
+"""Connection state shared by the client and server handshakes, and the configuration types."""
+
+from x509 import Certificate
+from ._wire import TlsError, put_u8, put_u24, append_all, ALERT_UNEXPECTED_MESSAGE, ALERT_CLOSE_NOTIFY, ALERT_INTERNAL_ERROR
+from ._wire import CT_CHANGE_CIPHER_SPEC, CT_ALERT, CT_HANDSHAKE, CT_APPLICATION_DATA
+from ._ks import KeySchedule, hash_bytes, hash_len, suite_hash, hkdf_expand_label, derive_secret
+from ._record import RecordReader, RecordWriter
+from ._rand import Entropy
+from ._sig import PrivateKey
+from ._msgs import HT_MESSAGE_HASH, GROUP_X25519, GROUP_SECP256R1, handshake_message
+
+ST_START: int = 0
+ST_C_WAIT_SH: int = 1
+ST_C_WAIT_EE: int = 2
+ST_C_WAIT_CERT_CR: int = 3
+ST_C_WAIT_CERT: int = 4
+ST_C_WAIT_CV: int = 5
+ST_C_WAIT_FIN: int = 6
+ST_S_WAIT_CH: int = 10
+ST_S_WAIT_CH2: int = 11
+ST_S_WAIT_CERT: int = 12
+ST_S_WAIT_CV: int = 13
+ST_S_WAIT_FIN: int = 14
+ST_CONNECTED: int = 20
+ST_FAILED: int = 30
+ST_CLOSED: int = 31
+
+MAX_HANDSHAKE_MESSAGE: int = 262144
+MAX_PENDING_APP: int = 1048576
+
+class Session:
+    """A resumable session: what a client keeps after a NewSessionTicket. `secret` is the
+    resumption PSK for this ticket (sensitive); `created_ms` is the client clock when it arrived."""
+    def __init__(self):
+        self.suite = 0
+        self.secret: list[int] = []
+        self.ticket: list[int] = []
+        self.age_add = 0
+        self.lifetime = 0
+        self.created_ms = 0
+        self.server_name = ""
+        self.alpn = ""
+
+class ServerCert:
+    """A certificate chain (DER, leaf first) and the private key of its leaf."""
+    def __init__(self, chain: list[list[int]], key: PrivateKey, leaf: Certificate):
+        self.chain = chain
+        self.key = key
+        self.leaf = leaf
+
+class ClientConfig:
+    """Client settings. `now_ms` is the wall clock in Unix milliseconds (the core has no clock).
+    `seed` is at least 32 bytes from a cryptographically secure source."""
+    def __init__(self, server_name: str):
+        self.server_name = server_name
+        self.alpn: list[str] = []
+        self.suites: list[int] = [0x1303, 0x1301, 0x1302]
+        self.groups: list[int] = [GROUP_X25519, GROUP_SECP256R1]
+        self.roots: list[Certificate] = []
+        self.pinned_certs: list[list[int]] = []
+        self.pinned_spki: list[list[int]] = []
+        self.now_ms = 0
+        self.seed: list[int] = []
+        self.sessions: list[Session] = []
+        self.insecure_skip_verify = False
+        self.check_hostname = True
+        self.client_chain: list[list[int]] = []
+        self.client_key: PrivateKey = PrivateKey(0, [], [])
+        self.has_client_cert = False
+        # Test hooks (RFC 8448 replay): a fixed ClientHello message and scripted entropy.
+        self.test_entropy: Entropy = Entropy([])
+        self.use_test_entropy = False
+        self.test_client_hello: list[int] = []
+        self.test_client_hello2: list[int] = []
+
+class ServerConfig:
+    def __init__(self):
+        self.certs: list[ServerCert] = []
+        self.alpn: list[str] = []
+        self.suites: list[int] = [0x1303, 0x1301, 0x1302]
+        self.groups: list[int] = [GROUP_X25519, GROUP_SECP256R1]
+        self.now_ms = 0
+        self.seed: list[int] = []
+        self.ticket_keys: list[list[int]] = []
+        self.tickets = 1
+        self.ticket_lifetime_s = 7200
+        self.client_auth = False
+        self.client_roots: list[Certificate] = []
+        self.honor_client_suite_order = False
+        self.use_test_entropy = False
+        self.test_entropy: Entropy = Entropy([])
+        # Test hooks (RFC 8448 replay).
+        self.test_extra_ee: list[int] = []
+        self.test_signature: list[int] = []
+        self.test_signature_scheme = 0
+        self.test_ticket: list[int] = []
+        self.test_ticket_nonce: list[int] = []
+        self.test_ticket_age_add = 0
+        self.test_ticket_extension: list[int] = []
+        self.test_hrr_cookie: list[int] = []
+        self.test_psk_ticket: list[int] = []
+        self.test_psk: list[int] = []
+
+    def add_certificate(self, chain: list[list[int]], key: PrivateKey, leaf: Certificate) -> None:
+        self.certs.append(ServerCert(chain, key, leaf))
+
+class Conn:
+    def __init__(self, is_client: bool, entropy: Entropy):
+        self.is_client = is_client
+        self.state = ST_START
+        self.entropy: Entropy = entropy
+        self.reader: RecordReader = RecordReader()
+        self.writer: RecordWriter = RecordWriter()
+        self.out: list[int] = []
+        self.hs_in: list[int] = []
+        self.hs_in_pos = 0
+        self.hs_out: list[int] = []
+        self.transcript: list[int] = []
+        self.suite = 0
+        self.hash_name = "sha256"
+        self.ks: KeySchedule = KeySchedule("sha256")
+        self.app_in: list[int] = []
+        self.pending_app: list[int] = []
+        self.handshake_done = False
+        self.peer_closed = False
+        self.sent_close = False
+        self.failed = False
+        self.error = ""
+        self.error_alert = 0
+        self.peer_alert = -1
+        self.alpn_selected = ""
+        self.group = 0
+        self.resumed = False
+        self.now_ms = 0
+        self.ccs_sent = False
+        self.ccs_seen = 0
+        self.compat_session_id: list[int] = []
+        self.hrr_done = False
+        self.client_hs_secret: list[int] = []
+        self.server_hs_secret: list[int] = []
+        self.client_app_secret: list[int] = []
+        self.server_app_secret: list[int] = []
+        self.resumption_master: list[int] = []
+        self.exporter_master: list[int] = []
+        self.peer_chain: list[list[int]] = []
+        self.sessions: list[Session] = []
+        self.records_since_update = 0
+        self.key_update_limit = 4194304
+        self.read_epoch = 0
+
+    def th(self) -> list[int]:
+        return hash_bytes(self.hash_name, self.transcript)
+
+    def set_suite(self, suite: int) -> None:
+        self.suite = suite
+        self.hash_name = suite_hash(suite)
+        self.ks = KeySchedule(self.hash_name)
+
+    def add_transcript(self, raw: list[int]) -> None:
+        self.transcript.extend(raw)
+
+    def collapse_transcript_for_hrr(self) -> None:
+        """Replace the transcript by a synthetic message_hash message (RFC 8446 section 4.4.1)."""
+        h: list[int] = hash_bytes(self.hash_name, self.transcript)
+        t: list[int] = []
+        put_u8(t, HT_MESSAGE_HASH)
+        put_u24(t, len(h))
+        t.extend(h)
+        self.transcript = t
+
+    def queue_hs(self, raw: list[int]) -> None:
+        self.transcript.extend(raw)
+        self.hs_out.extend(raw)
+
+    def flush_hs(self, legacy_version: int) -> None:
+        if len(self.hs_out) == 0:
+            return
+        self.out.extend(self.writer.write(CT_HANDSHAKE, self.hs_out, legacy_version))
+        self.hs_out = []
+
+    def send_ccs(self) -> None:
+        if self.ccs_sent:
+            return
+        self.ccs_sent = True
+        self.out.extend([CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1])
+
+    def send_alert(self, desc: int) -> None:
+        level: int = 2
+        if desc == ALERT_CLOSE_NOTIFY:
+            level = 1
+        self.out.extend(self.writer.write(CT_ALERT, [level, desc], 0x0303))
+
+    def take_output(self) -> list[int]:
+        o: list[int] = self.out
+        self.out = []
+        return o
+
+    def install_write(self, secret: list[int]) -> None:
+        self.writer.state.install(self.suite, secret)
+
+    def install_read(self, secret: list[int]) -> None:
+        self.reader.state.install(self.suite, secret)
+        self.read_epoch = self.read_epoch + 1
+
+    def send_app_data(self, data: list[int]) -> None:
+        if self.sent_close:
+            raise TlsError(ALERT_INTERNAL_ERROR, "connection is closed for writing")
+        if not self.handshake_done:
+            if len(self.pending_app) + len(data) > MAX_PENDING_APP:
+                raise TlsError(ALERT_INTERNAL_ERROR, "too much data queued before the handshake finished")
+            append_all(self.pending_app, data)
+            return
+        append_all(self.out, self.writer.write(CT_APPLICATION_DATA, data, 0x0303))
+        self.maybe_rekey()
+
+    def maybe_rekey(self) -> None:
+        if self.writer.state.seq >= self.key_update_limit:
+            self.send_key_update(False)
+
+    def send_key_update(self, request: bool) -> None:
+        if not self.handshake_done:
+            raise TlsError(ALERT_INTERNAL_ERROR, "KeyUpdate before the handshake finished")
+        v: int = 0
+        if request:
+            v = 1
+        msg: list[int] = handshake_message(24, [v])
+        self.out.extend(self.writer.write(CT_HANDSHAKE, msg, 0x0303))
+        self.rotate_write_secret()
+
+    def next_secret(self, secret: list[int]) -> list[int]:
+        return hkdf_expand_label(self.hash_name, secret, "traffic upd", [], hash_len(self.hash_name))
+
+    def rotate_write_secret(self) -> None:
+        if self.is_client:
+            self.client_app_secret = self.next_secret(self.client_app_secret)
+            self.install_write(self.client_app_secret)
+        else:
+            self.server_app_secret = self.next_secret(self.server_app_secret)
+            self.install_write(self.server_app_secret)
+
+    def rotate_read_secret(self) -> None:
+        if self.is_client:
+            self.server_app_secret = self.next_secret(self.server_app_secret)
+            self.install_read(self.server_app_secret)
+        else:
+            self.client_app_secret = self.next_secret(self.client_app_secret)
+            self.install_read(self.client_app_secret)
+
+    def complete(self) -> None:
+        self.handshake_done = True
+        self.state = ST_CONNECTED
+        if len(self.pending_app) > 0:
+            data: list[int] = self.pending_app
+            self.pending_app = []
+            append_all(self.out, self.writer.write(CT_APPLICATION_DATA, data, 0x0303))

@@ -1,0 +1,261 @@
+"""Wire primitives: alert codes, the error type, big-endian writers and a bounds-checked reader."""
+
+# Alert descriptions (RFC 8446 section 6).
+ALERT_CLOSE_NOTIFY: int = 0
+ALERT_UNEXPECTED_MESSAGE: int = 10
+ALERT_BAD_RECORD_MAC: int = 20
+ALERT_RECORD_OVERFLOW: int = 22
+ALERT_HANDSHAKE_FAILURE: int = 40
+ALERT_BAD_CERTIFICATE: int = 42
+ALERT_UNSUPPORTED_CERTIFICATE: int = 43
+ALERT_CERTIFICATE_REVOKED: int = 44
+ALERT_CERTIFICATE_EXPIRED: int = 45
+ALERT_CERTIFICATE_UNKNOWN: int = 46
+ALERT_ILLEGAL_PARAMETER: int = 47
+ALERT_UNKNOWN_CA: int = 48
+ALERT_ACCESS_DENIED: int = 49
+ALERT_DECODE_ERROR: int = 50
+ALERT_DECRYPT_ERROR: int = 51
+ALERT_PROTOCOL_VERSION: int = 70
+ALERT_INSUFFICIENT_SECURITY: int = 71
+ALERT_INTERNAL_ERROR: int = 80
+ALERT_INAPPROPRIATE_FALLBACK: int = 86
+ALERT_USER_CANCELED: int = 90
+ALERT_MISSING_EXTENSION: int = 109
+ALERT_UNSUPPORTED_EXTENSION: int = 110
+ALERT_UNRECOGNIZED_NAME: int = 112
+ALERT_BAD_CERTIFICATE_STATUS_RESPONSE: int = 113
+ALERT_UNKNOWN_PSK_IDENTITY: int = 115
+ALERT_CERTIFICATE_REQUIRED: int = 116
+ALERT_NO_APPLICATION_PROTOCOL: int = 120
+
+# Record content types.
+CT_CHANGE_CIPHER_SPEC: int = 20
+CT_ALERT: int = 21
+CT_HANDSHAKE: int = 22
+CT_APPLICATION_DATA: int = 23
+
+class TlsError(Exception):
+    """A protocol or configuration failure. `alert` is the alert description sent to the peer."""
+    def __init__(self, alert: int, msg: str):
+        super().__init__(msg)
+        self.alert = alert
+        self.msg = msg
+
+def alert_name(code: int) -> str:
+    if code == 0:
+        return "close_notify"
+    if code == 10:
+        return "unexpected_message"
+    if code == 20:
+        return "bad_record_mac"
+    if code == 22:
+        return "record_overflow"
+    if code == 40:
+        return "handshake_failure"
+    if code == 42:
+        return "bad_certificate"
+    if code == 43:
+        return "unsupported_certificate"
+    if code == 44:
+        return "certificate_revoked"
+    if code == 45:
+        return "certificate_expired"
+    if code == 46:
+        return "certificate_unknown"
+    if code == 47:
+        return "illegal_parameter"
+    if code == 48:
+        return "unknown_ca"
+    if code == 49:
+        return "access_denied"
+    if code == 50:
+        return "decode_error"
+    if code == 51:
+        return "decrypt_error"
+    if code == 70:
+        return "protocol_version"
+    if code == 71:
+        return "insufficient_security"
+    if code == 80:
+        return "internal_error"
+    if code == 86:
+        return "inappropriate_fallback"
+    if code == 90:
+        return "user_canceled"
+    if code == 109:
+        return "missing_extension"
+    if code == 110:
+        return "unsupported_extension"
+    if code == 112:
+        return "unrecognized_name"
+    if code == 115:
+        return "unknown_psk_identity"
+    if code == 116:
+        return "certificate_required"
+    if code == 120:
+        return "no_application_protocol"
+    return "alert_" + str(code)
+
+def put_u8(out: list[int], v: int) -> None:
+    out.append(v & 255)
+
+def put_u16(out: list[int], v: int) -> None:
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+def put_u24(out: list[int], v: int) -> None:
+    out.append((v >> 16) & 255)
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+def put_u32(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+def put_bytes(out: list[int], b: list[int]) -> None:
+    out.extend(b)
+
+def put_vec8(out: list[int], b: list[int]) -> None:
+    out.append(len(b) & 255)
+    out.extend(b)
+
+def put_vec16(out: list[int], b: list[int]) -> None:
+    put_u16(out, len(b))
+    out.extend(b)
+
+def put_vec24(out: list[int], b: list[int]) -> None:
+    put_u24(out, len(b))
+    out.extend(b)
+
+def append_all(dst: list[int], src: list[int]) -> None:
+    """Append every element of src to dst. A plain loop: list.extend is about ten times slower here."""
+    i = 0
+    n: int = len(src)
+    while i < n:
+        dst.append(src[i])
+        i = i + 1
+
+def concat2(a: list[int], b: list[int]) -> list[int]:
+    out: list[int] = []
+    out.extend(a)
+    out.extend(b)
+    return out
+
+def ascii_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+def ascii_text(b: list[int]) -> str:
+    chars: list[str] = []
+    for x in b:
+        chars.append(chr(x))
+    return "".join(chars)
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    i = 0
+    while i < n:
+        out.append(0)
+        i = i + 1
+    return out
+
+def hex_text(b: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    for x in b:
+        out.append(digits[x >> 4])
+        out.append(digits[x & 15])
+    return "".join(out)
+
+class Reader:
+    """Reads big-endian fields from `data[pos:end]`. Underflow raises a decode_error TlsError."""
+    def __init__(self, data: list[int], pos: int, end: int):
+        self.data = data
+        self.pos = pos
+        self.end = end
+
+    def remaining(self) -> int:
+        return self.end - self.pos
+
+    def at_end(self) -> bool:
+        return self.pos >= self.end
+
+    def _need(self, n: int) -> None:
+        if n < 0 or self.pos + n > self.end:
+            raise TlsError(ALERT_DECODE_ERROR, "message truncated")
+
+    def u8(self) -> int:
+        self._need(1)
+        v: int = self.data[self.pos]
+        self.pos = self.pos + 1
+        return v
+
+    def u16(self) -> int:
+        self._need(2)
+        v: int = self.data[self.pos] * 256 + self.data[self.pos + 1]
+        self.pos = self.pos + 2
+        return v
+
+    def u24(self) -> int:
+        self._need(3)
+        v: int = self.data[self.pos] * 65536 + self.data[self.pos + 1] * 256 + self.data[self.pos + 2]
+        self.pos = self.pos + 3
+        return v
+
+    def u32(self) -> int:
+        self._need(4)
+        v: int = self.data[self.pos] * 16777216 + self.data[self.pos + 1] * 65536 + self.data[self.pos + 2] * 256 + self.data[self.pos + 3]
+        self.pos = self.pos + 4
+        return v
+
+    def bytes(self, n: int) -> list[int]:
+        self._need(n)
+        out: list[int] = self.data[self.pos:self.pos + n]
+        self.pos = self.pos + n
+        return out
+
+    def skip(self, n: int) -> None:
+        self._need(n)
+        self.pos = self.pos + n
+
+    def vec8(self) -> list[int]:
+        n: int = self.u8()
+        return self.bytes(n)
+
+    def vec16(self) -> list[int]:
+        n: int = self.u16()
+        return self.bytes(n)
+
+    def vec24(self) -> list[int]:
+        n: int = self.u24()
+        return self.bytes(n)
+
+    def sub8(self) -> Reader:
+        n: int = self.u8()
+        self._need(n)
+        r: Reader = Reader(self.data, self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return r
+
+    def sub16(self) -> Reader:
+        n: int = self.u16()
+        self._need(n)
+        r: Reader = Reader(self.data, self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return r
+
+    def sub24(self) -> Reader:
+        n: int = self.u24()
+        self._need(n)
+        r: Reader = Reader(self.data, self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return r
+
+    def finish(self) -> None:
+        if self.pos != self.end:
+            raise TlsError(ALERT_DECODE_ERROR, "trailing bytes in message")

@@ -1,0 +1,221 @@
+"""A thin blocking socket adapter: TLS over a tigr_net TCP connection.
+
+    from tigr_net import listen, dial
+    from tls import ClientConfig
+    from tls_net import tls_dial, tls_accept
+
+    cfg = ClientConfig("example.org")
+    cfg.seed = secure_random_bytes(48)
+    cfg.now_ms = unix_ms
+    cfg.roots = roots
+    t = tls_dial("example.org:443", cfg, 5000)
+    if t.err < 0:
+        print(t.error_text())
+    t.write_text("hello")
+    n = t.read(buf, 0, 4096)
+
+It mirrors the tigr_net Conn contract: results are ints, `>= 0` is success and `< 0` is the error
+`-NET_E_*` (or `-TLS_E_FAILED` when the handshake or the protocol failed: `error_text()` says why).
+`read` returns 0 only after the peer's close_notify; a TCP end of stream without close_notify is
+`-NET_E_EOF` (a possible truncation attack), like Go's io.ErrUnexpectedEOF. The adapter has no
+clock, no randomness and no socket option of its own: the configuration brings `seed` and `now_ms`.
+"""
+
+from tigr_net import Conn, dial, NET_E_EOF, NET_E_TIMEOUT, NET_E_CLOSED, NET_E_OTHER, NET_E_INVAL, err_name
+from tls import Connection, ClientConfig, ServerConfig, TlsError, new_client, new_server, alert_name
+
+TLS_E_FAILED: int = 100
+CHUNK: int = 16384
+
+class TlsConn:
+    """A TLS connection over a Conn. `err` is 0 when usable."""
+    def __init__(self, conn: Conn, tls: Connection, err: int):
+        self.conn = conn
+        self.tls = tls
+        self.err = err
+        self.rbuf: list[u8] = []
+        self.rbuf_ready = False
+        self.text = ""
+
+    def _fail_text(self) -> None:
+        if self.tls.has_failed():
+            if self.tls.received_alert() >= 0:
+                self.text = "peer sent alert " + alert_name(self.tls.received_alert()) + ": " + self.tls.error_message()
+            else:
+                self.text = self.tls.error_message()
+
+    def error_text(self) -> str:
+        """Why the connection failed (TLS error text, or the network error name)."""
+        if self.text != "":
+            return self.text
+        return err_name(self.err)
+
+    def _send_pending(self) -> int:
+        out: list[int] = self.tls.take_output()
+        if len(out) == 0:
+            return 0
+        raw: list[u8] = []
+        for b in out:
+            raw.append(u8(b))
+        r: int = self.conn.write(raw, 0, len(raw))
+        return r
+
+    def _receive(self) -> int:
+        """Read some bytes from the socket into the TLS engine. Returns the count, 0 at TCP EOF, < 0 on error."""
+        if not self.rbuf_ready:
+            i = 0
+            while i < 17408:
+                self.rbuf.append(u8(0))
+                i = i + 1
+            self.rbuf_ready = True
+        n: int = self.conn.read(self.rbuf, 0, 17408)
+        if n <= 0:
+            return n
+        data: list[int] = []
+        j = 0
+        while j < n:
+            data.append(int(self.rbuf[j]))
+            j = j + 1
+        self.tls.feed(data)
+        return n
+
+    def handshake(self, timeout_ms: int) -> int:
+        """Run the handshake to completion (deadline in ms from now). 0 on success."""
+        if self.err < 0:
+            return self.err
+        self.conn.set_deadline(timeout_ms)
+        while not self.tls.is_handshake_complete():
+            r: int = self._send_pending()
+            if r < 0:
+                self.err = r
+                self._fail_text()
+                return r
+            if self.tls.has_failed():
+                self.err = -TLS_E_FAILED
+                self._fail_text()
+                return self.err
+            n: int = self._receive()
+            if n == 0:
+                self.err = -NET_E_EOF
+                self._fail_text()
+                self.text = "connection closed during the handshake"
+                return self.err
+            if n < 0:
+                self.err = n
+                return n
+        r2: int = self._send_pending()
+        self.conn.set_deadline(-1)
+        if r2 < 0:
+            self.err = r2
+            return r2
+        return 0
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        """Up to `n` plaintext bytes into buf[off:]. 0 after close_notify, < 0 on error."""
+        if self.err < 0:
+            return self.err
+        if n <= 0:
+            return 0
+        while self.tls.pending_read() == 0:
+            if self.tls.has_failed():
+                self.err = -TLS_E_FAILED
+                self._fail_text()
+                return self.err
+            if self.tls.is_peer_closed():
+                return 0
+            r: int = self._receive()
+            if r == 0:
+                if self.tls.is_peer_closed():
+                    return 0
+                return -NET_E_EOF
+            if r < 0:
+                return r
+            self._send_pending()
+        data: list[int] = self.tls.read()
+        take: int = len(data)
+        if take > n:
+            take = n
+        i = 0
+        while i < take:
+            buf[off + i] = u8(data[i])
+            i = i + 1
+        if take < len(data):
+            self.tls.unread(data[take:])
+        return take
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        """Send all `n` bytes of buf[off:] or fail."""
+        if self.err < 0:
+            return self.err
+        sent = 0
+        while sent < n:
+            m: int = n - sent
+            if m > CHUNK:
+                m = CHUNK
+            piece: list[int] = []
+            i = 0
+            while i < m:
+                piece.append(int(buf[off + sent + i]))
+                i = i + 1
+            try:
+                self.tls.write(piece)
+            except TlsError as e:
+                self.err = -TLS_E_FAILED
+                self.text = e.msg
+                return self.err
+            r: int = self._send_pending()
+            if r < 0:
+                return r
+            sent = sent + m
+        return sent
+
+    def write_text(self, text: str) -> int:
+        raw: list[u8] = []
+        for ch in text:
+            raw.append(u8(ord(ch)))
+        return self.write(raw, 0, len(raw))
+
+    def close(self) -> int:
+        """Send close_notify and close the socket."""
+        self.tls.close()
+        self._send_pending()
+        return self.conn.close()
+
+    def close_and_wait(self, timeout_ms: int) -> bool:
+        """Send close_notify, wait up to `timeout_ms` for the peer's close_notify, then close the
+        socket. True when the peer closed cleanly."""
+        self.tls.close()
+        self._send_pending()
+        self.conn.set_deadline(timeout_ms)
+        clean = False
+        scratch: list[u8] = [u8(0)]
+        while True:
+            r: int = self.read(scratch, 0, 1)
+            if r == 0:
+                clean = True
+                break
+            if r < 0:
+                break
+        self.conn.close()
+        return clean
+
+def tls_client(conn: Conn, cfg: ClientConfig, timeout_ms: int) -> TlsConn:
+    """Run a client handshake over an already connected `conn`."""
+    if conn.err < 0:
+        return TlsConn(conn, new_client(cfg), conn.err)
+    t: TlsConn = TlsConn(conn, new_client(cfg), 0)
+    t.handshake(timeout_ms)
+    return t
+
+def tls_dial(addr: str, cfg: ClientConfig, timeout_ms: int) -> TlsConn:
+    """Connect to "host:port" and perform the handshake within `timeout_ms` in total for each step."""
+    c: Conn = dial(addr, timeout_ms)
+    return tls_client(c, cfg, timeout_ms)
+
+def tls_accept(conn: Conn, cfg: ServerConfig, timeout_ms: int) -> TlsConn:
+    """Run a server handshake over an accepted `conn`."""
+    if conn.err < 0:
+        return TlsConn(conn, new_server(cfg), conn.err)
+    t: TlsConn = TlsConn(conn, new_server(cfg), 0)
+    t.handshake(timeout_ms)
+    return t

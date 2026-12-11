@@ -1,0 +1,58 @@
+"""Randomness for a connection.
+
+TLS needs random bytes (hello randoms, ephemeral keys, ticket nonces). The core never reads an
+operating system source: the caller supplies a seed of cryptographically secure bytes and `Entropy`
+expands it with HMAC-SHA256 in counter mode, replacing the key after every request (backtracking
+resistance). `Entropy.scripted` returns the given bytes verbatim, in order; tests use it to replay
+RFC 8448 traces.
+"""
+
+from hmac import hmac_sha256
+from sha2 import sha256
+from ._wire import TlsError, ALERT_INTERNAL_ERROR, ascii_bytes, put_u32
+
+class Entropy:
+    def __init__(self, seed: list[int]):
+        self.scripted = False
+        self.script: list[int] = []
+        self.script_pos = 0
+        self.counter = 0
+        label: list[int] = ascii_bytes("tigr-tls entropy v1")
+        label.extend(seed)
+        self.key: list[int] = sha256(label)
+        self.seeded = len(seed) >= 32
+
+    def reseed(self, more: list[int]) -> None:
+        data: list[int] = []
+        data.extend(self.key)
+        data.extend(more)
+        self.key = sha256(data)
+        if len(more) >= 32:
+            self.seeded = True
+
+    def take(self, n: int) -> list[int]:
+        if self.scripted:
+            if self.script_pos + n > len(self.script):
+                raise TlsError(ALERT_INTERNAL_ERROR, "scripted entropy exhausted")
+            out: list[int] = self.script[self.script_pos:self.script_pos + n]
+            self.script_pos = self.script_pos + n
+            return out
+        if not self.seeded:
+            raise TlsError(ALERT_INTERNAL_ERROR, "no entropy: supply at least 32 secure random bytes as the seed")
+        res: list[int] = []
+        while len(res) < n:
+            blk: list[int] = [1]
+            put_u32(blk, self.counter)
+            self.counter = self.counter + 1
+            res.extend(hmac_sha256(self.key, blk))
+        nxt: list[int] = [2]
+        put_u32(nxt, self.counter)
+        self.counter = self.counter + 1
+        self.key = hmac_sha256(self.key, nxt)
+        return res[0:n]
+
+def scripted_entropy(data: list[int]) -> Entropy:
+    e: Entropy = Entropy([])
+    e.scripted = True
+    e.script = data
+    return e

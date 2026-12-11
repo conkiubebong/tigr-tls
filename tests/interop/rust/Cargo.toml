@@ -1,0 +1,20 @@
+[package]
+name = "tigr_tls_interop"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pemfile = "2"
+
+[[bin]]
+name = "rtls_server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "rtls_client"
+path = "src/bin/client.rs"
+[[bin]]
+name = "rtls_bench"
+path = "src/bin/bench.rs"
