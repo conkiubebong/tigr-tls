@@ -63,12 +63,12 @@ main()
 ## Session resumption
 
 - **Server:** set `ticket_keys` to a list of 32 byte secrets. The first key seals new tickets, all of them open tickets, so rotate by putting a new key in front. With no key the server sends no tickets. `tickets` (default 1) is how many are sent per connection, `ticket_lifetime_s` (default 7200) how long they are valid.
-- **Client:** `take_sessions()` returns the `Session` objects received since the last call. Put them in `ClientConfig.sessions` of the next connection. A session is used only if its server name matches, its cipher suite is offered and it has not expired.
+- **Client:** `take_sessions()` returns the `Session` objects received since the last call. Put them in `ClientConfig.sessions` of the next connection. A session is used only if its server name matches, its cipher suite is offered, it has not expired and the server certificate chain it came from passes the current `roots`, name check and pins. A session from a connection made with `insecure_skip_verify` is used only by another such configuration. If you store sessions yourself, keep `peer_chain` and `verified` too: without them the session is not offered.
 - `did_resume()` tells whether it worked. A ticket that the server cannot use leads to a full handshake.
 
 Tickets are stateless (sealed with ChaCha20-Poly1305) and use PSK with ephemeral Diffie-Hellman (`psk_dhe_ke`). There is no 0-RTT. Nothing stops a ticket from being used again within its lifetime. A `Session` holds a secret: protect it like a key.
 
-See the [warning about client certificates](certificates.md#client-certificates) and [seeds](getting-started.md#randomness-and-time).
+See [client certificates](certificates.md#client-certificates) and [seeds](getting-started.md#randomness-and-time).
 
 ## KeyUpdate
 

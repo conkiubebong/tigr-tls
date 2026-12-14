@@ -30,7 +30,9 @@ MAX_PENDING_APP: int = 1048576
 
 class Session:
     """A resumable session: what a client keeps after a NewSessionTicket. `secret` is the
-    resumption PSK for this ticket (sensitive); `created_ms` is the client clock when it arrived."""
+    resumption PSK for this ticket (sensitive); `created_ms` is the client clock when it arrived.
+    `peer_chain` is the server's certificate chain (DER, leaf first) and `verified` says whether the
+    server proved it holds the leaf's key; a client that verifies only resumes when both hold."""
     def __init__(self):
         self.suite = 0
         self.secret: list[int] = []
@@ -40,6 +42,8 @@ class Session:
         self.created_ms = 0
         self.server_name = ""
         self.alpn = ""
+        self.peer_chain: list[list[int]] = []
+        self.verified = False
 
 class ServerCert:
     """A certificate chain (DER, leaf first) and the private key of its leaf."""

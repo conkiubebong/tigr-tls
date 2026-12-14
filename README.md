@@ -2,7 +2,7 @@
 
 TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking through `tigr-x509` with a trust store or pinned certificates, and a blocking socket adapter over `tigr-net`. TLS 1.3 only, no RSA. Windows x64 verified; see [platforms](tls/docs/platforms.md).
 
-> **Before you rely on it:** `pinned_spki` can be bypassed, and a session ticket skips client authentication on servers that share ticket keys. Read [security notes](tls/docs/limits.md#security-notes).
+> **Upgrading from 0.1.1 or older:** those releases let `pinned_spki` be bypassed and let a session ticket skip client authentication. Both are fixed in the source here, not yet in a release. Read [security notes](tls/docs/limits.md#security-notes).
 
 ## Install
 

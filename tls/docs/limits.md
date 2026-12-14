@@ -2,11 +2,20 @@
 
 ## Security notes
 
-These follow from the code as it is now. They were reproduced with a small in-process program.
+These follow from the code as it is now.
 
-- **`pinned_spki` can be bypassed.** It matches any certificate the server sends, not only those of the verified chain. A server that appends the pinned certificate to its own chain passes. Without `roots`, that means any server with a copy of the pinned certificate is accepted. Use `pinned_certs` (leaf only).
-- **A ticket skips client authentication across configurations.** Tickets do not record whether a client certificate was checked. A server with `client_auth = True` resumes a ticket issued by a server without it, if they share `ticket_keys`. Use separate keys.
-- **Reusing a server seed repeats randomness.** Everything random in a connection comes from `cfg.seed`. Two connections made with the same seed get the same server random and ephemeral key, and can reuse a ticket nonce under the same ticket key. Set a new `seed` before every `new_server` or `tls_accept`, and use a new one for every client too.
+- **Reusing a seed is still unsafe.** Everything random in a connection comes from `cfg.seed`. A server also mixes the ClientHello and `now_ms` into it, so a reused seed does not repeat its random values for a different ClientHello. A replayed ClientHello at the same `now_ms` still gets the same answer, and anyone who learns a seed can compute the keys of every connection made with it. A client mixes in nothing: the same seed gives the same client random and ephemeral key. Set a new `seed` before every `new_server`, `tls_accept` and `new_client`.
+- **`insecure_skip_verify` ignores pins** as well as roots.
+- **Server name on resumption.** A server does not compare the SNI of a resumed connection with the one the ticket was issued for. Give virtual hosts that must stay apart different ticket keys.
+
+### Fixed after 0.1.1
+
+Releases 0.1.0 and 0.1.1 have these faults:
+
+- `pinned_spki` matched any certificate the server sent, so appending the pinned certificate to another chain passed, and without `roots` that was enough to be accepted.
+- A server with `client_auth = True` resumed a ticket issued without client authentication, when both shared `ticket_keys`.
+- A client offered a stored session whatever its current settings were, including a session from a connection made with `insecure_skip_verify`.
+- A reused server seed repeated the server random, the ephemeral key and possibly ticket nonces.
 
 ## What is supported
 

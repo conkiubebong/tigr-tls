@@ -152,6 +152,7 @@ class ChainResult:
         self.ok = ok
         self.alert = alert
         self.error = error
+        self.path: list[Certificate] = []      # on success: leaf to trust anchor, every link checked
 
 def _alert_for(kind: str) -> int:
     if kind == "expired" or kind == "not_yet_valid":
@@ -188,7 +189,9 @@ def verify_chain_with_roots(chain: list[Certificate], roots: list[Certificate], 
         if s == SIG_UNSUPPORTED:
             return ChainResult(False, ALERT_UNSUPPORTED_CERTIFICATE, "certificate signature algorithm is not supported")
         j = j + 1
-    return ChainResult(True, 0, "")
+    good: ChainResult = ChainResult(True, 0, "")
+    good.path = path
+    return good
 
 def spki_sha256(cert: Certificate) -> list[int]:
     return sha256(cert.spki)

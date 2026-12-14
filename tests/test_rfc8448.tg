@@ -5,6 +5,7 @@
 # replays the recorded CertificateVerify signature. Everything else is produced or checked by the
 # library and compared with the RFC bytes.
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/tg.ps1 tests/test_rfc8448.tg
+import sys
 from support import Checker, unhex, tohex, read_lines
 from tls import ClientConfig, ServerConfig, new_client, new_server, p256_key, PrivateKey
 from tls._rand import scripted_entropy
@@ -239,4 +240,4 @@ replay_server(c, vs, "7", True)
 replay_hrr_client(c, vs)
 replay_hrr_server(c, vs)
 psk_binder(c, vs)
-c.finish()
+sys.exit(c.finish())

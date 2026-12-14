@@ -8,13 +8,13 @@ A client refuses every server until you give it something to trust.
 | --- | --- |
 | `roots` | list of `x509.Certificate`; the chain must lead to one of them and pass `tigr-x509`'s checks (validity, CA flags, path length, name constraints, extended key usage, host name or IP against the SANs) |
 | `pinned_certs` | list of SHA-256 hashes of certificate DER; the server's **leaf** must match one |
-| `pinned_spki` | list of SHA-256 hashes of public key info (SPKI); **see the warning below** |
+| `pinned_spki` | list of SHA-256 hashes of public key info (SPKI); with `roots`, any certificate of the **verified path** may match (leaf, intermediate or trust anchor); without `roots`, only the leaf |
 | `check_hostname` | default `True`: compare the certificate with `server_name` |
 | `insecure_skip_verify` | accept anything; for tests only |
 
 With pins and no `roots`, the pin is the only check: validity dates and host name are not checked. With pins and `roots`, both must pass.
 
-> **Warning: do not rely on `pinned_spki`.** It matches any certificate in the list the server sends, including one that is not part of the verified chain. An attacker who has a copy of the pinned certificate (certificates are public) can append it to his own chain. With no `roots`, the client then accepts his certificate. Use `pinned_certs`, which compares the leaf only.
+Certificates the server sends that are not part of the verified path are never matched. When several paths are possible, only the one that was verified counts. Releases up to 0.1.1 matched any certificate sent, which made `pinned_spki` bypassable.
 
 `server_name` is sent as SNI (unless it is an IP literal) and is the name checked against the certificate. An empty name with `check_hostname = True` and `roots` set is refused.
 
@@ -36,7 +36,7 @@ RSA, P-384 and P-521 are not supported. `tigr-x509` can create Ed25519 certifica
 
 On the server set `client_auth = True` and `client_roots`. On the client set `client_chain`, `client_key` and `has_client_cert = True`. After the handshake, `server.peer_certificates()` holds the client's chain as DER.
 
-> **Warning:** a resumed connection does not ask for a client certificate, and the ticket does not record whether one was checked. A ticket issued by a server without `client_auth` is accepted by a server with `client_auth` that has the same `ticket_keys`. Give servers with different client requirements different ticket keys, or leave `ticket_keys` empty. On a resumed connection `peer_certificates()` is empty.
+A resumed connection asks for no client certificate, and `peer_certificates()` is empty on it. The ticket records which `client_roots` the client was verified against and when the first certificate on that path expires. A server with `client_auth = True` resumes it only when both still hold; otherwise it does a full handshake and asks again. Changing `client_roots`, including their order, therefore invalidates earlier tickets. Removing a client's access by other means needs new `ticket_keys`.
 
 The client's certificate checks happen when the server reads them, after the client already reports a complete handshake, so check the server's side (or read from the connection) to know that the client was accepted.
 

@@ -1,5 +1,6 @@
 # Robustness: mutated and random input must never crash the process (a trap kills it) and must never
 # be accepted as a valid handshake unless it is the original bytes. Deterministic pseudo random data.
+import sys
 from support import Checker
 from harness import *
 from tls import ClientConfig, ServerConfig, new_client, new_server, Connection
@@ -128,4 +129,4 @@ sv5 = new_server(sc)
 pump(cl5, sv5)
 c.check("corrupt certificate: client does not complete", not cl5.is_handshake_complete() and cl5.has_failed())
 
-c.finish()
+sys.exit(c.finish())

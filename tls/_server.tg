@@ -33,6 +33,8 @@ class ServerCtx:
         self.client_chain: list[Certificate] = []
         self.client_authed = False
         self.client_leaf: Certificate = Certificate()
+        self.client_binding: list[int] = []   # which client_roots the client was verified against
+        self.client_expiry = 0                # first not_after on that path (Unix seconds)
         self.first_random: list[int] = []
         self.first_suites: list[int] = []
         self.first_session_id: list[int] = []
@@ -45,22 +47,43 @@ def _ticket_aead_key(ticket_key: list[int]) -> list[int]:
 def _ticket_key_id(ticket_key: list[int]) -> list[int]:
     return sha256(ascii_bytes("tigr-tls ticket id") + ticket_key)[0:4]
 
+def _client_binding(cfg: ServerConfig) -> list[int]:
+    data: list[int] = ascii_bytes("tigr-tls client roots")
+    for root in cfg.client_roots:
+        data.extend(sha256(root.raw))
+    return sha256(data)
+
+def _put_u64(out: list[int], v: int) -> None:
+    j = 7
+    while j >= 0:
+        out.append((v >> (8 * j)) & 255)
+        j = j - 1
+
+def _read_u64(rd: Reader) -> int:
+    v: int = 0
+    k = 0
+    while k < 8:
+        v = v * 256 + rd.u8()
+        k = k + 1
+    return v
+
 def seal_ticket(c: Conn, s: ServerCtx, psk: list[int], age_add: int) -> list[int]:
     cfg: ServerConfig = s.cfg
     pt: list[int] = []
-    put_u8(pt, 1)
+    put_u8(pt, 2)
     put_u16(pt, c.suite)
-    ms: int = c.now_ms
-    j = 7
-    while j >= 0:
-        pt.append((ms >> (8 * j)) & 255)
-        j = j - 1
+    _put_u64(pt, c.now_ms)
     put_u32(pt, age_add)
     put_vec8(pt, psk)
     put_vec8(pt, ascii_bytes(c.alpn_selected))
     put_vec8(pt, ascii_bytes(s.sni))
+    put_vec8(pt, s.client_binding)
+    _put_u64(pt, s.client_expiry)
     key: list[int] = cfg.ticket_keys[0]
-    nonce: list[int] = c.entropy.take(12)
+    # The nonce also depends on the ticket contents, so it differs even if the seed was reused.
+    material: list[int] = c.entropy.take(12)
+    material.extend(pt)
+    nonce: list[int] = hmac_sha256(hmac_sha256(key, ascii_bytes("tigr-tls ticket nonce")), material)[0:12]
     a = new_aead("chacha20-poly1305", _ticket_aead_key(key))
     out: list[int] = []
     out.extend(_ticket_key_id(key))
@@ -77,6 +100,8 @@ class OpenedTicket:
         self.psk: list[int] = []
         self.alpn = ""
         self.sni = ""
+        self.client_binding: list[int] = []
+        self.client_expiry = 0
 
 def open_ticket(s: ServerCtx, ticket: list[int]) -> OpenedTicket:
     res: OpenedTicket = OpenedTicket()
@@ -99,19 +124,16 @@ def open_ticket(s: ServerCtx, ticket: list[int]) -> OpenedTicket:
         pt: list[int] = r.plaintext
         try:
             rd: Reader = Reader(pt, 0, len(pt))
-            if rd.u8() != 1:
+            if rd.u8() != 2:
                 return res
             res.suite = rd.u16()
-            ms: int = 0
-            k = 0
-            while k < 8:
-                ms = ms * 256 + rd.u8()
-                k = k + 1
-            res.created_ms = ms
+            res.created_ms = _read_u64(rd)
             res.age_add = rd.u32()
             res.psk = rd.vec8()
             res.alpn = ascii_text(rd.vec8())
             res.sni = ascii_text(rd.vec8())
+            res.client_binding = rd.vec8()
+            res.client_expiry = _read_u64(rd)
             res.ok = True
         except TlsError as te:
             res.ok = False
@@ -207,6 +229,15 @@ def _build_hrr(c: Conn, s: ServerCtx, group: int) -> list[int]:
     put_vec16(body, exts)
     return handshake_message(HT_SERVER_HELLO, body)
 
+def _client_auth_ok(c: Conn, s: ServerCtx, t: OpenedTicket) -> bool:
+    """A resumed handshake asks for no certificate: with `client_auth`, accept only a ticket from a
+    client that was verified against these `client_roots` with certificates that are still valid."""
+    if not s.cfg.client_auth:
+        return True
+    if len(s.cfg.client_roots) == 0 or t.client_binding != _client_binding(s.cfg):
+        return False
+    return c.now_ms // 1000 <= t.client_expiry
+
 def _try_psk(c: Conn, s: ServerCtx, ch: ClientHello, raw: list[int]) -> None:
     """Select a valid resumption ticket. On success sets s.psk_index and s.psk."""
     s.psk_index = -1
@@ -218,7 +249,7 @@ def _try_psk(c: Conn, s: ServerCtx, ch: ClientHello, raw: list[int]) -> None:
     i = 0
     while i < len(ch.psk_identities):
         t: OpenedTicket = open_ticket(s, ch.psk_identities[i].identity)
-        if t.ok and suite_supported(t.suite):
+        if t.ok and suite_supported(t.suite) and _client_auth_ok(c, s, t):
             age: int = c.now_ms - t.created_ms
             if age >= 0 and age <= s.cfg.ticket_lifetime_s * 1000 and suite_hash(t.suite) == suite_hash(c.suite):
                 hn: str = suite_hash(t.suite)
@@ -231,6 +262,8 @@ def _try_psk(c: Conn, s: ServerCtx, ch: ClientHello, raw: list[int]) -> None:
                 if want == ch.psk_binders[i]:
                     s.psk_index = i
                     s.psk = t.psk
+                    s.client_binding = t.client_binding
+                    s.client_expiry = t.client_expiry
                     return
                 raise TlsError(ALERT_DECRYPT_ERROR, "invalid PSK binder")
         i = i + 1
@@ -246,6 +279,12 @@ def _handle_client_hello(c: Conn, s: ServerCtx, body: list[int], raw: list[int],
         if ch.random != s.first_random or ch.suites != s.first_suites or ch.session_id != s.first_session_id:
             raise TlsError(ALERT_ILLEGAL_PARAMETER, "second ClientHello differs from the first")
     s.ch = ch
+    # Tie the server's random values to this ClientHello, so a seed that was used before does not
+    # repeat them for another client.
+    seen: list[int] = []
+    _put_u64(seen, c.now_ms)
+    seen.extend(raw)
+    c.entropy.mix(seen)
     if ch.has_server_name:
         s.sni = ch.server_name
     suite: int = _choose_suite(s, ch)
@@ -419,6 +458,11 @@ def _process_client_certificate(c: Conn, s: ServerCtx, body: list[int], raw: lis
     if not res.ok:
         raise TlsError(res.alert, "client certificate verification failed: " + res.error)
     s.client_leaf = chain[0]
+    s.client_binding = _client_binding(s.cfg)
+    s.client_expiry = res.path[0].not_after
+    for cert in res.path:
+        if cert.not_after < s.client_expiry:
+            s.client_expiry = cert.not_after
     c.add_transcript(raw)
     c.state = ST_S_WAIT_CV
 

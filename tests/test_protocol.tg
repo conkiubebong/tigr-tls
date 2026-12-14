@@ -1,9 +1,10 @@
 # Protocol behaviour of the sans-IO connections: negotiation, resumption, key updates, client
 # authentication, pinning and every way a peer can misbehave.
+import sys
 from support import Checker, tohex
 from harness import *
 from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
-from tls import Connection, p256_key
+from tls import Connection, Session, p256_key
 from x509 import parse_certificate
 from sha2 import sha256
 
@@ -173,8 +174,6 @@ c.check("two tickets received", len(sessions) == 2)
 c.check("first handshake not resumed", not cl.did_resume())
 cc2 = client_config("localhost", "ca_p256", 82)
 cc2.sessions = sessions
-cc2.roots = []
-cc2.insecure_skip_verify = False
 cl2 = new_client(cc2)
 sv2 = new_server(sc)
 pump(cl2, sv2)
@@ -450,4 +449,157 @@ except Exception as e:
     raised = True
 c.check("write after failure raises", raised)
 
-c.finish()
+# ---- pins cover the verified chain only ---------------------------------------------------------
+def pin_case(name: str, chain: str, key: str, extra: list[int], roots: str, pin: list[int], ok: bool) -> None:
+    sc = server_config(chain, key, 130)
+    if len(extra) > 0:
+        sc.certs[0].chain.append(extra)
+    cc = client_config("localhost", "ca_p256", 131)
+    if roots == "":
+        cc.roots = []
+    cc.pinned_spki = [pin]
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    if ok:
+        c.check(name, cl.is_handshake_complete())
+    else:
+        c.check(name, cl.has_failed() and cl.error_alert() == 42 and not cl.is_handshake_complete())
+
+def spki_of(name: str, i: int) -> list[int]:
+    return sha256(parse_certificate(load_chain(name)[i]).spki)
+
+pin_case("appended pinned certificate, no roots: rejected", "untrusted_p256", "untrusted_p256", leaf_der, "", spki, False)
+pin_case("appended pinned certificate, with roots: rejected", "server_p256", "server_p256", load_chain("untrusted_p256")[0], "ca_p256", spki_of("untrusted_p256", 0), False)
+pin_case("intermediate pin without roots: rejected", "chain_p256", "chain_leaf_p256", [], "", spki_of("chain_p256", 1), False)
+pin_case("intermediate pin with roots: accepted", "chain_p256", "chain_leaf_p256", [], "ca_p256", spki_of("chain_p256", 1), True)
+pin_case("trust anchor pin with roots: accepted", "server_p256", "server_p256", [], "ca_p256", spki_of("ca_p256", 0), True)
+pin_case("leaf pin with roots: accepted", "server_p256", "server_p256", [], "ca_p256", spki, True)
+
+# ---- tickets and client authentication ------------------------------------------------------------
+def with_client_cert(cc: ClientConfig) -> ClientConfig:
+    cc.client_chain = load_chain("client_p256")
+    cc.client_key = load_private_key_pem(read_bytes(FIXTURES + "client_p256.key"))
+    cc.has_client_cert = True
+    return cc
+
+def auth_server(tag: int, auth: bool, roots: str) -> ServerConfig:
+    sc = server_config("server_p256", "server_p256", tag)
+    sc.ticket_keys = [seed_bytes(201, 32)]
+    sc.client_auth = auth
+    if auth:
+        sc.client_roots = load_certs(roots)
+    return sc
+
+def get_sessions(sc: ServerConfig, cc: ClientConfig) -> list[Session]:
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    cl.write([1])
+    pump(cl, sv)
+    return cl.take_sessions()
+
+def resume(sc: ServerConfig, cc: ClientConfig, s: list[Session]) -> list[Connection]:
+    cc.sessions = s
+    cl = new_client(cc)
+    sv = new_server(sc)
+    pump(cl, sv)
+    return [cl, sv]
+
+plain = get_sessions(auth_server(140, False, ""), client_config("localhost", "ca_p256", 141))
+c.check("ticket without client auth issued", len(plain) == 1)
+p = resume(auth_server(142, True, "ca_p256"), client_config("localhost", "ca_p256", 143), plain)
+c.check("unauthenticated ticket: client_auth server does not resume", not p[1].did_resume())
+c.check("unauthenticated ticket: certificate still required", p[1].has_failed() and p[1].error_alert() == 116)
+p = resume(auth_server(144, True, "ca_p256"), with_client_cert(client_config("localhost", "ca_p256", 145)), plain)
+c.check("unauthenticated ticket: full handshake with a certificate", p[1].is_handshake_complete() and not p[1].did_resume() and len(p[1].peer_certificates()) == 1)
+
+authed = get_sessions(auth_server(146, True, "ca_p256"), with_client_cert(client_config("localhost", "ca_p256", 147)))
+p = resume(auth_server(148, True, "ca_p256"), client_config("localhost", "ca_p256", 149), authed)
+c.check("authenticated ticket resumes", p[1].is_handshake_complete() and p[1].did_resume())
+p[1].write([1])
+pump(p[0], p[1])
+again = p[0].take_sessions()
+p = resume(auth_server(150, True, "ca_p256"), client_config("localhost", "ca_p256", 151), again)
+c.check("ticket from a resumed connection stays authenticated", p[1].is_handshake_complete() and p[1].did_resume())
+p = resume(auth_server(152, True, "ca_ed25519"), client_config("localhost", "ca_p256", 153), authed)
+c.check("other client_roots: ticket not resumed", not p[1].did_resume() and p[1].has_failed())
+
+# client certificate that expires between the ticket and the resumption
+EXPIRY_MS: int = 2682374400000
+sc = auth_server(154, True, "ca_p256")
+sc.now_ms = EXPIRY_MS - 1000000
+cc = with_client_cert(client_config("localhost", "ca_p256", 155))
+cc.now_ms = EXPIRY_MS - 1000000
+late = get_sessions(sc, cc)
+c.check("ticket near expiry issued", len(late) == 1)
+sc = auth_server(156, True, "ca_p256")
+sc.now_ms = EXPIRY_MS + 1000000
+cc = client_config("localhost", "ca_p256", 157)
+cc.now_ms = EXPIRY_MS + 1000000
+cc.insecure_skip_verify = True
+p = resume(sc, cc, late)
+c.check("expired client certificate: ticket not resumed", not p[1].did_resume() and p[1].has_failed())
+
+# ---- the client resumes only what its current settings would accept --------------------------------
+def client_resume_case(name: str, first: ClientConfig, second: ClientConfig, sc: ServerConfig, resumed: bool, ok: bool) -> None:
+    s = get_sessions(sc, first)
+    c.check(name + ": ticket issued", len(s) == 1)
+    good = server_config("server_p256", "server_p256", 161)
+    good.ticket_keys = sc.ticket_keys
+    p = resume(good, second, s)
+    c.check(name + ": resumed", p[0].did_resume() == resumed)
+    c.check(name + ": outcome", p[0].is_handshake_complete() == ok)
+
+cc = client_config("localhost", "ca_p256", 162)
+cc.insecure_skip_verify = True
+client_resume_case("insecure session, strict client", cc, client_config("localhost", "ca_p256", 163), server_config("untrusted_p256", "untrusted_p256", 164), False, True)
+
+# a server that shows the real chain but cannot sign with its key
+forged = server_config("server_p256", "server_p256", 165)
+forged.test_signature = [1, 2, 3]
+forged.test_signature_scheme = 0x0403
+cc = client_config("localhost", "ca_p256", 166)
+cc.insecure_skip_verify = True
+client_resume_case("unproven chain, strict client", cc, client_config("localhost", "ca_p256", 167), forged, False, True)
+
+cc = client_config("localhost", "ca_p256", 168)
+second = client_config("localhost", "ca_p256", 169)
+second.pinned_certs = [sha256(load_chain("untrusted_p256")[0])]
+client_resume_case("session outside the pins", cc, second, server_config("server_p256", "server_p256", 170), False, False)
+
+second = client_config("localhost", "ca_p256", 171)
+second.roots = []
+client_resume_case("client without trust settings", client_config("localhost", "ca_p256", 172), second, server_config("server_p256", "server_p256", 173), False, False)
+
+second = client_config("localhost", "ca_p256", 174)
+second.pinned_spki = [spki]
+client_resume_case("session inside the pins", client_config("localhost", "ca_p256", 175), second, server_config("server_p256", "server_p256", 176), True, True)
+
+# ---- a reused server seed ------------------------------------------------------------------------
+def server_flight(client_tag: int, seed: list[int]) -> list[int]:
+    sc = server_config("server_p256", "server_p256", 180)
+    sc.seed = seed
+    cl = new_client(client_config("localhost", "ca_p256", client_tag))
+    sv = new_server(sc)
+    sv.feed(cl.take_output())
+    return sv.take_output()
+
+f1 = server_flight(181, seed_bytes(180, 48))
+f2 = server_flight(182, seed_bytes(180, 48))
+c.check("reused seed: server random differs", f1[11:43] != f2[11:43])
+# record header 5, handshake header 4, version 2, random 32, session id 33, suite 2, compression 1, extensions 2, key_share header 8
+c.check("reused seed: server key share differs", f1[89:121] != f2[89:121])
+
+sa = get_sessions(server_config("server_p256", "server_p256", 183), client_config("localhost", "ca_p256", 184))
+sb = get_sessions(server_config("server_p256", "server_p256", 183), client_config("localhost", "ca_p256", 185))
+c.check("reused seed: ticket nonce differs", sa[0].ticket[4:16] != sb[0].ticket[4:16])
+
+sc = server_config("server_p256", "server_p256", 186)
+sc.seed = []
+cl = new_client(client_config("localhost", "ca_p256", 187))
+sv = new_server(sc)
+sv.feed(cl.take_output())
+c.check("unseeded server still refuses", sv.has_failed() and sv.error_alert() == 80)
+
+sys.exit(c.finish())

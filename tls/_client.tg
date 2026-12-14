@@ -34,6 +34,8 @@ class ClientCtx:
         self.cert_req_context: list[int] = []
         self.cert_req_sig_algs: list[int] = []
         self.server_authed = False
+        self.server_ders: list[list[int]] = []   # the server's chain, this handshake or the resumed one
+        self.server_verified = False             # CertificateVerify checked against that chain
 
 def _new_p256_priv(c: Conn) -> list[int]:
     i = 0
@@ -58,6 +60,22 @@ def _key_share_for(c: Conn, x: ClientCtx, group: int) -> list[int]:
 def _is_ip_literal(name: str) -> bool:
     return len(parse_ip(name)) > 0
 
+def _session_trusted(c: Conn, x: ClientCtx, s: Session) -> bool:
+    """A resumed handshake sends no certificate, so the one the session came from has to pass
+    today's settings (roots, name, pins, validity) before the ticket is offered."""
+    if not s.verified or len(s.peer_chain) == 0:
+        return False
+    try:
+        chain: list[Certificate] = []
+        for der in s.peer_chain:
+            chain.append(parse_certificate(der))
+        _verify_server_chain(c, x, chain)
+    except X509Error as xe:
+        return False
+    except TlsError as te:
+        return False
+    return True
+
 def _usable_session(x: ClientCtx, c: Conn) -> bool:
     for s in x.cfg.sessions:
         if not suite_supported(s.suite):
@@ -72,6 +90,8 @@ def _usable_session(x: ClientCtx, c: Conn) -> bool:
         if age_ms < 0 or age_ms > s.lifetime * 1000:
             continue
         if s.server_name != x.cfg.server_name:
+            continue
+        if not x.cfg.insecure_skip_verify and not _session_trusted(c, x, s):
             continue
         x.session = s
         x.has_session = True
@@ -304,6 +324,8 @@ def _handle_server_hello(c: Conn, x: ClientCtx, body: list[int], raw: list[int])
     c.group = sh.group
     if use_psk:
         c.resumed = True
+        x.server_ders = x.session.peer_chain
+        x.server_verified = x.session.verified
         c.ks.start_early(x.session.secret)
     else:
         c.ks.start_early([])
@@ -358,37 +380,42 @@ def _process_certificate_request(c: Conn, x: ClientCtx, body: list[int], raw: li
     c.add_transcript(raw)
     c.state = ST_C_WAIT_CERT
 
+def _pin_matches(cfg: ClientConfig, path: list[Certificate]) -> bool:
+    """`path` starts at the leaf and holds only certificates that are authenticated: the verified
+    path up to the trust anchor, or the leaf alone when there are no roots. Other certificates the
+    server sends prove nothing (anyone can append a public certificate) and are never matched."""
+    lh: list[int] = cert_sha256(path[0])
+    for p in cfg.pinned_certs:
+        if p == lh:
+            return True
+    for cert in path:
+        sh: list[int] = spki_sha256(cert)
+        for q in cfg.pinned_spki:
+            if q == sh:
+                return True
+    return False
+
 def _verify_server_chain(c: Conn, x: ClientCtx, chain: list[Certificate]) -> None:
     cfg: ClientConfig = x.cfg
     if cfg.insecure_skip_verify:
         return
-    leaf: Certificate = chain[0]
-    pinned: bool = False
     has_pins: bool = len(cfg.pinned_certs) > 0 or len(cfg.pinned_spki) > 0
-    if has_pins:
-        lh: list[int] = cert_sha256(leaf)
-        for p in cfg.pinned_certs:
-            if p == lh:
-                pinned = True
-        for cert in chain:
-            sh: list[int] = spki_sha256(cert)
-            for q in cfg.pinned_spki:
-                if q == sh:
-                    pinned = True
-        if not pinned:
-            raise TlsError(ALERT_BAD_CERTIFICATE, "server certificate does not match any pin")
-        if len(cfg.roots) == 0:
-            return
+    path: list[Certificate] = [chain[0]]
     if len(cfg.roots) == 0:
-        raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no trust anchors configured: set roots, pins or insecure_skip_verify")
-    host: str = ""
-    if cfg.check_hostname:
-        host = cfg.server_name
-        if host == "":
-            raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no server name to check the certificate against: set server_name or check_hostname = False")
-    res = verify_chain_with_roots(chain, cfg.roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
-    if not res.ok:
-        raise TlsError(res.alert, "certificate verification failed: " + res.error)
+        if not has_pins:
+            raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no trust anchors configured: set roots, pins or insecure_skip_verify")
+    else:
+        host: str = ""
+        if cfg.check_hostname:
+            host = cfg.server_name
+            if host == "":
+                raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no server name to check the certificate against: set server_name or check_hostname = False")
+        res = verify_chain_with_roots(chain, cfg.roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
+        if not res.ok:
+            raise TlsError(res.alert, "certificate verification failed: " + res.error)
+        path = res.path
+    if has_pins and not _pin_matches(cfg, path):
+        raise TlsError(ALERT_BAD_CERTIFICATE, "server certificate does not match any pin")
 
 def _process_certificate(c: Conn, x: ClientCtx, body: list[int], raw: list[int]) -> None:
     m: CertificateMsg = parse_certificate_msg(body)
@@ -405,6 +432,7 @@ def _process_certificate(c: Conn, x: ClientCtx, body: list[int], raw: list[int])
             raise TlsError(ALERT_BAD_CERTIFICATE, "malformed certificate: " + xe.msg)
         ders.append(e.der)
     c.peer_chain = ders
+    x.server_ders = ders
     _verify_server_chain(c, x, chain)
     x.leaf = chain[0]
     x.chain = chain
@@ -424,6 +452,7 @@ def _process_certificate_verify(c: Conn, x: ClientCtx, body: list[int], raw: lis
         if not verify_message(x.leaf, m.scheme, content, m.signature):
             raise TlsError(ALERT_DECRYPT_ERROR, "invalid CertificateVerify signature")
     x.server_authed = True
+    x.server_verified = not x.cfg.insecure_skip_verify
     c.add_transcript(raw)
     c.state = ST_C_WAIT_FIN
 
@@ -515,6 +544,8 @@ def client_post_handshake(c: Conn, x: ClientCtx, htype: int, body: list[int]) ->
         s.created_ms = c.now_ms
         s.server_name = x.cfg.server_name
         s.alpn = c.alpn_selected
+        s.peer_chain = x.server_ders
+        s.verified = x.server_verified
         c.sessions.append(s)
         return
     raise TlsError(ALERT_UNEXPECTED_MESSAGE, "unexpected post-handshake message " + str(htype))

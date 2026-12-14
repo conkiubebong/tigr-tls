@@ -69,7 +69,7 @@ Both classes also have `test_*` fields and `use_test_entropy`. They replay the R
 | `export_keying_material(label, context, length)` | RFC 8446 section 7.5 exporter |
 | `traffic_secrets()`, `resumption_master_secret()` | secrets, for tests and key logging; treat as secret |
 
-`Session` has the fields `suite`, `secret`, `ticket`, `age_add`, `lifetime`, `created_ms`, `server_name` and `alpn`.
+`Session` has the fields `suite`, `secret`, `ticket`, `age_add`, `lifetime`, `created_ms`, `server_name`, `alpn`, `peer_chain` (the server's DER chain) and `verified` (whether the server proved it holds the leaf's key).
 
 ## Keys
 

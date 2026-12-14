@@ -1,5 +1,6 @@
 # In-process handshakes between this library's client and server over generated certificates:
 # Ed25519 and P-256 chains, mixed chains, failures, ALPN, suites, groups, resumption, KeyUpdate, client auth.
+import sys
 from support import Checker, tohex
 from harness import *
 from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
@@ -51,4 +52,4 @@ fails("untrusted ed", "untrusted_ed25519", "untrusted_ed25519", "ca_ed25519", "l
 fails("expired ed", "expired_ed25519", "expired_ed25519", "ca_ed25519", "localhost", 29, 45)
 fails("wrong root type", "server_p256", "server_p256", "ca_ed25519", "localhost", 31, 48)
 
-c.finish()
+sys.exit(c.finish())

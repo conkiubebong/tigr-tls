@@ -30,6 +30,11 @@ class Entropy:
         if len(more) >= 32:
             self.seeded = True
 
+    def mix(self, data: list[int]) -> None:
+        """Fold public per-connection data into the generator. It adds no secrecy, so unlike
+        `reseed` it never makes an unseeded generator usable."""
+        self.key = hmac_sha256(self.key, data)
+
     def take(self, n: int) -> list[int]:
         if self.scripted:
             if self.script_pos + n > len(self.script):
