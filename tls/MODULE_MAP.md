@@ -3,7 +3,7 @@
 **tigr-tls**: TLS 1.3 (RFC 8446), sans-IO client and server, plus a blocking adapter over tigr-net.
 
 - Distribution: `tigr-tls`. Imports: `tls` (the engine, no sockets) and `tls_net` (the socket adapter).
-- Dependencies: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr-x509` (which brings `tigr-asn1`, `tigr-bytesutil`), and `tigr-net` for `tls_net` only.
+- Dependencies: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr-x509` (which brings `tigr-asn1`, `tigr-bytesutil`), and `tigr-net` (which uses `tigr-win32` on Windows) for `tls_net` only.
 
 ## Capabilities
 
@@ -21,6 +21,7 @@
 
 ## Source ownership and imports
 
+- `tls/docs/`: user documentation, see [docs/README.md](docs/README.md).
 - `tls/__init__.tg`: re-exports the public names.
 - `tls/_wire.tg`: alerts, `TlsError`, big-endian writers, `Reader`. No imports.
 - `tls/_ks.tg`: cipher suites, HKDF-Expand-Label, Derive-Secret, `KeySchedule`, Finished and binders. Imports `hkdf`, `hmac`, `sha2`, `subtle`.
@@ -32,7 +33,7 @@
 - `tls/_client.tg`, `tls/_server.tg`: the two handshake state machines. Import `x25519`, `p256`, `x509`, and for tickets `aead`.
 - `tls/_conn.tg`: `Connection`, the public engine (record loop, handshake reassembly, key changes, alerts).
 - `tls_net.tg`: imports `tigr_net` and `tls`.
-- `tests/`: `test_rfc8448.tg`, `test_handshake.tg`, `test_protocol.tg`, `test_fuzz.tg`, `bench_tls.tg`, `interop/` (Tigr, Go and rustls programs and the driver), generated throwaway test certificates in `work/fixtures`, `vectors/rfc8448.txt`.
+- `tests/`: `test_rfc8448.tg`, `test_handshake.tg`, `test_protocol.tg`, `test_fuzz.tg`, `benchmarks/bench_tls.tg`, `examples/loopback.tg`, `interop/` (Tigr, Go and rustls programs and the driver), generated throwaway test certificates in `work/fixtures`, `vectors/rfc8448.txt`.
 
 ## Dependencies
 

@@ -2,7 +2,7 @@
 # to install the released dependencies (see tests/deps.ps1).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1                 Windows x64, unit tests
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Target linux-x64   Linux x64 in WSL Debian
-#   ... -Interop   also run the live interop matrix (needs Go and cargo, see README "Tests")
+#   ... -Interop   also run the live interop matrix (needs Go and cargo, see tls/docs/testing.md)
 param([string]$Target = 'windows-x64', [string]$Daomai = '', [switch]$Interop)
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Daomai) { $Daomai = if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' } }

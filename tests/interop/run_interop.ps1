@@ -1,7 +1,7 @@
 # Live loopback interop: the Tigr TLS client and server against Go crypto/tls and rustls, both directions.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests/interop/run_interop.ps1 [-Platform windows|linux] [-Filter regex]
-# Needs the fixtures (tests/fixtures), the Tigr programs (tests/interop/build.ps1), the Go programs and the
-# rustls programs (see README, "Tests"). linux runs the same scenarios in WSL Debian.
+# Needs the fixtures (work/fixtures), the Tigr programs (tests/interop/build.ps1), the Go programs and the
+# rustls programs (see tls/docs/testing.md). linux runs the same scenarios in WSL Debian.
 param([string]$Platform = 'windows', [string]$Filter = '', [switch]$Verbose2)
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $fx = Join-Path $root 'work\fixtures'

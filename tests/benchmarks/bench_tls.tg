@@ -1,5 +1,5 @@
 # Performance of the sans-IO engine (no sockets): full and resumed handshakes and record throughput.
-# Build natively and run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/interop/build.ps1 -Source tests/bench_tls.tg
+# Build natively and run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/interop/build.ps1 -Source tests/benchmarks/bench_tls.tg
 from harness import *
 from tls import ClientConfig, ServerConfig, new_client, new_server, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, GROUP_X25519, GROUP_SECP256R1
 from tigr_net import now_ms

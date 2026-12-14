@@ -12,7 +12,7 @@
     send(conn.take_output())
     conn.write(request); response = conn.read()
 
-See README.md for the full API.
+See tls/docs/api.md for the full API.
 """
 
 from ._wire import TlsError, alert_name
