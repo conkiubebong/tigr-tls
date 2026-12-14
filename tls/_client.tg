@@ -12,6 +12,7 @@ from ._msgs import *
 from ._state import *
 from ._sig import PrivateKey, verify_message, sign_message, cert_key_kind, verify_chain_with_roots, spki_sha256, cert_sha256, KEY_NONE
 from ._sig import KEY_ED25519, KEY_P256
+from ._roots import system_roots
 from ._rand import Entropy
 
 class ClientCtx:
@@ -21,7 +22,7 @@ class ClientCtx:
         self.p256_priv: list[int] = []
         self.sent_group = 0
         self.offered_exts: list[int] = []
-        self.sent_sig_algs: list[int] = [SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519]
+        self.sent_sig_algs: list[int] = [SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519, SIG_ECDSA_SECP384R1_SHA384, SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512, SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512]
         self.has_session = False
         self.session: Session = Session()
         self.psk_offered = False
@@ -401,16 +402,21 @@ def _verify_server_chain(c: Conn, x: ClientCtx, chain: list[Certificate]) -> Non
         return
     has_pins: bool = len(cfg.pinned_certs) > 0 or len(cfg.pinned_spki) > 0
     path: list[Certificate] = [chain[0]]
-    if len(cfg.roots) == 0:
-        if not has_pins:
+    roots: list[Certificate] = cfg.roots
+    if len(roots) == 0 and not has_pins:
+        if not cfg.use_system_roots:
             raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no trust anchors configured: set roots, pins or insecure_skip_verify")
-    else:
+        # Any public CA can issue for any name, so the system roots are worth nothing without the name check.
+        if not cfg.check_hostname:
+            raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no trust anchors configured: the system roots need check_hostname, or set roots or pins")
+        roots = system_roots()
+    if len(roots) > 0:
         host: str = ""
         if cfg.check_hostname:
             host = cfg.server_name
             if host == "":
                 raise TlsError(ALERT_CERTIFICATE_UNKNOWN, "no server name to check the certificate against: set server_name or check_hostname = False")
-        res = verify_chain_with_roots(chain, cfg.roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
+        res = verify_chain_with_roots(chain, roots, c.now_ms // 1000, host, [OID_EKU_SERVER_AUTH])
         if not res.ok:
             raise TlsError(res.alert, "certificate verification failed: " + res.error)
         path = res.path
@@ -447,6 +453,9 @@ def _process_certificate_verify(c: Conn, x: ClientCtx, body: list[int], raw: lis
             offered = True
     if not offered and not x.cfg.insecure_skip_verify:
         raise TlsError(ALERT_ILLEGAL_PARAMETER, "server used a signature scheme we did not offer")
+    pkcs1: bool = m.scheme == SIG_RSA_PKCS1_SHA256 or m.scheme == SIG_RSA_PKCS1_SHA384 or m.scheme == SIG_RSA_PKCS1_SHA512
+    if pkcs1 and not x.cfg.insecure_skip_verify:
+        raise TlsError(ALERT_ILLEGAL_PARAMETER, "RSA PKCS#1 v1.5 is not allowed in CertificateVerify")
     if not x.cfg.insecure_skip_verify:
         content: list[int] = certificate_verify_content(True, c.th())
         if not verify_message(x.leaf, m.scheme, content, m.signature):

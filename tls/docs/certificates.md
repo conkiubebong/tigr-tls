@@ -2,11 +2,12 @@
 
 ## What a client trusts
 
-A client refuses every server until you give it something to trust.
+With neither `roots` nor pins a client trusts the [operating system's roots](#system-roots).
 
 | `ClientConfig` field | Effect |
 | --- | --- |
-| `roots` | list of `x509.Certificate`; the chain must lead to one of them and pass `tigr-x509`'s checks (validity, CA flags, path length, name constraints, extended key usage, host name or IP against the SANs) |
+| `use_system_roots` | default `True`; `False` makes a client without `roots` and pins refuse every server |
+| `roots` | list of `x509.Certificate`; when not empty, only these are trusted. The chain must lead to one of them and pass `tigr-x509`'s checks (validity, CA flags, path length, name constraints, extended key usage, host name or IP against the SANs) |
 | `pinned_certs` | list of SHA-256 hashes of certificate DER; the server's **leaf** must match one |
 | `pinned_spki` | list of SHA-256 hashes of public key info (SPKI); with `roots`, any certificate of the **verified path** may match (leaf, intermediate or trust anchor); without `roots`, only the leaf |
 | `check_hostname` | default `True`: compare the certificate with `server_name` |
@@ -17,6 +18,34 @@ With pins and no `roots`, the pin is the only check: validity dates and host nam
 Certificates the server sends that are not part of the verified path are never matched. When several paths are possible, only the one that was verified counts. Releases up to 0.1.1 matched any certificate sent, which made `pinned_spki` bypassable.
 
 `server_name` is sent as SNI (unless it is an IP literal) and is the name checked against the certificate. An empty name with `check_hostname = True` and `roots` set is refused.
+
+## System roots
+
+With no `roots` and no pins, the chain must lead to a root of the operating system, and `check_hostname` must stay `True`: any public CA can issue a certificate for any name, so a client that skips the name check is refused instead.
+
+| System | Source |
+| --- | --- |
+| Windows | the current user's `ROOT` store (includes the machine's), without certificates that are in the `Disallowed` store or that Windows restricts to uses other than server authentication |
+| Linux | the first of `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/ssl/cert.pem`; needs the Linux `tigr_net_sys.tg`, see [platforms](platforms.md#linux) |
+
+If the roots cannot be loaded, or none is usable, the handshake fails. They are loaded once per process.
+
+`system_roots()` returns them, and `load_roots_pem(data)` reads a PEM bundle of your own (certificates it cannot parse are skipped; a bundle with none raises `TlsError`). To add a private CA to the public ones:
+
+```tigr
+from tls import ClientConfig, system_roots, load_roots_pem
+import fs
+
+def main() -> None:
+    cfg = ClientConfig("intranet.example")
+    cfg.roots = system_roots()
+    for cert in load_roots_pem(fs.read_bytes("corp-ca.pem")):
+        cfg.roots.append(cert)
+
+main()
+```
+
+Know the [limits of the system roots](limits.md#system-roots), and that there is no revocation checking.
 
 ## Server certificates
 
@@ -30,7 +59,7 @@ Certificates the server sends that are not part of the verified path are never m
 | `ed25519_key(seed)` | a 32 byte seed |
 | `p256_key(scalar)` | a 32 byte big-endian scalar |
 
-RSA, P-384 and P-521 are not supported. `tigr-x509` can create Ed25519 certificates (`generate_local_tls_certificate`, `issue_certificate`); many clients, browsers among them, do not accept Ed25519 server certificates.
+These are the keys `tigr-tls` can sign with: there are no RSA or P-384 private keys. A client verifies servers that use them. `tigr-x509` can create Ed25519 certificates (`generate_local_tls_certificate`, `issue_certificate`); many clients, browsers among them, do not accept Ed25519 server certificates.
 
 ## Client certificates
 

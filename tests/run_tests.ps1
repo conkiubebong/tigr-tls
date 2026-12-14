@@ -15,7 +15,7 @@ $isLinux = $Target -like 'linux*'
 $out = Join-Path $root "work\bin\$Target"
 New-Item -ItemType Directory -Force $out | Out-Null
 $failed = 0
-foreach ($t in 'test_rfc8448', 'test_handshake', 'test_protocol', 'test_fuzz') {
+foreach ($t in 'test_rfc8448', 'test_handshake', 'test_protocol', 'test_webpki', 'test_fuzz') {
     $exe = Join-Path $out ($t + $(if ($isLinux) { '' } else { '.exe' }))
     Write-Host "== $t ($Target)"
     & $Daomai build "tests/$t.tg" @paths --target $Target --release -o $exe

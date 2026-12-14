@@ -1,0 +1,78 @@
+# Live check against public HTTPS servers with the default settings: system roots, name check.
+# Needs the network, so it is not part of run_tests.ps1. Build it with the os_windows (or os_linux)
+# and interop folders on the path, then: sites [@tigr HOST...]
+import sys
+from cli import cli_args
+from osenv import os_random, os_unix_ms
+from tls_net import tls_dial, TlsConn
+from tls import ClientConfig, suite_name
+from x509 import Certificate, parse_certificate, generate_self_signed, CertParams
+
+DEFAULT_HOSTS: str = "example.com www.google.com www.cloudflare.com github.com api.github.com www.microsoft.com www.apple.com www.amazon.com www.wikipedia.org www.mozilla.org letsencrypt.org www.youtube.com www.facebook.com pypi.org www.debian.org crates.io go.dev www.netflix.com stackoverflow.com www.bbc.com www.ssl.com test-dv-rsa.ssl.com test-dv-ecc.ssl.com www.digicert.com vnexpress.net"
+
+# Must fail: wrong host, untrusted root, expired, self signed (badssl.com serves some of these over TLS 1.2 only).
+BAD_HOSTS: str = "wrong.host.badssl.com untrusted-root.badssl.com expired.badssl.com self-signed.badssl.com expired-rsa-dv.ssl.com revoked.badssl.com"
+
+def unrelated_root() -> Certificate:
+    params: CertParams = CertParams(["CN", "unrelated root"], 0, 4000000000)
+    params.is_ca = True
+    return parse_certificate(generate_self_signed(os_random(32), params))
+
+def check(host: str) -> bool:
+    return check_as(host, host, 0, [])
+
+# expect is the name the certificate must carry; shift_ms moves the clock; oots replaces the system roots.
+def check_as(host: str, expect: str, shift_ms: int, roots: list[Certificate]) -> bool:
+    started: int = os_unix_ms()
+    cfg = ClientConfig(expect)
+    cfg.seed = os_random(48)
+    cfg.now_ms = started + shift_ms
+    cfg.roots = roots
+    cfg.alpn = ["http/1.1"]
+    t: TlsConn = tls_dial(host + ":443", cfg, 15000)
+    if t.err < 0:
+        print("FAIL " + host + ": " + t.error_text())
+        return False
+    took: int = os_unix_ms() - started
+    w: int = t.write_text("HEAD / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: tigr-tls-live\r\nConnection: close\r\n\r\n")
+    buf: list[u8] = []
+    i = 0
+    while i < 512:
+        buf.append(u8(0))
+        i = i + 1
+    n: int = 0
+    if w >= 0:
+        n = t.read(buf, 0, 512)
+    if n <= 0:
+        print("FAIL " + host + ": no response: " + t.error_text())
+        return False
+    line: list[str] = []
+    k = 0
+    while k < n and int(buf[k]) != 13:
+        line.append(chr(int(buf[k])))
+        k = k + 1
+    print("OK   " + host + " " + str(took) + " ms " + suite_name(t.tls.cipher_suite()) + " | " + "".join(line))
+    t.close()
+    return True
+
+def main() -> int:
+    args: list[str] = cli_args()
+    hosts: list[str] = args
+    if len(hosts) == 0:
+        hosts = DEFAULT_HOSTS.split(" ")
+    good = 0
+    for h in hosts:
+        if check(h):
+            good = good + 1
+    print("connected " + str(good) + " of " + str(len(hosts)))
+    if len(args) == 0:
+        print("--- these must all fail")
+        for b in BAD_HOSTS.split(" "):
+            check(b)
+        # real servers, wrong expectations
+        check_as("github.com", "example.org", 0, [])                       # wrong host
+        check_as("github.com", "github.com", 20 * 365 * 86400000, [])     # expired
+        check_as("github.com", "github.com", 0, [unrelated_root()])      # untrusted root
+    return 0
+
+sys.exit(main())

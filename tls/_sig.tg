@@ -2,18 +2,23 @@
 
 from asn1 import Asn1Error, parse, children, decode_int, decode_oid, decode_octet_string, content, TAG_SEQUENCE, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID
 from pem import decode_all
-from p256 import public_key as p256_public_key, ecdsa_sign, ecdsa_verify, ecdsa_verify_message, sig_to_der, sig_from_der, is_valid_private_key, parse_public_key
+from p256 import public_key as p256_public_key, ecdsa_sign, ecdsa_verify, sig_to_der, sig_from_der, is_valid_private_key, parse_public_key
+from p384 import sig_from_der as p384_sig_from_der, ecdsa_verify_message as p384_verify_message
+from rsa import verify_pss_message
 from ed25519_api import derive_public_key_bytes, sign_bytes, verify_bytes
 from sha2 import sha256
-from x509 import Certificate, VerifyOptions, verify_chain, verify_hostname, check_signature_from, fingerprint_sha256
-from x509 import SIG_OK, SIG_BAD, SIG_UNSUPPORTED, OID_KEY_EC, OID_KEY_ED25519, OID_CURVE_P256, OID_SIG_ECDSA_SHA256, OID_SIG_ECDSA_SHA384, OID_SIG_ED25519
+from x509 import Certificate, VerifyOptions, verify_chain, verify_hostname, fingerprint_sha256
+from x509 import OID_KEY_EC, OID_KEY_ED25519, OID_KEY_RSA, OID_CURVE_P256, OID_CURVE_P384
 from ._wire import TlsError, ascii_bytes
 from ._wire import ALERT_BAD_CERTIFICATE, ALERT_UNSUPPORTED_CERTIFICATE, ALERT_CERTIFICATE_EXPIRED, ALERT_UNKNOWN_CA, ALERT_ILLEGAL_PARAMETER, ALERT_DECRYPT_ERROR, ALERT_INTERNAL_ERROR, ALERT_CERTIFICATE_UNKNOWN
-from ._msgs import SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519
+from ._msgs import SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519, SIG_ECDSA_SECP384R1_SHA384
+from ._msgs import SIG_RSA_PSS_RSAE_SHA256, SIG_RSA_PSS_RSAE_SHA384, SIG_RSA_PSS_RSAE_SHA512
 
 KEY_NONE: int = 0
 KEY_ED25519: int = 1
 KEY_P256: int = 2
+KEY_RSA: int = 3      # verification only: there is no RSA private key
+KEY_P384: int = 4     # verification only
 
 class PrivateKey:
     """A server (or client) signing key. `kind` is KEY_ED25519 (32 byte seed) or KEY_P256
@@ -119,6 +124,20 @@ def verify_message(cert: Certificate, scheme: int, message: list[int], signature
         if len(raw) != 64:
             return False
         return ecdsa_verify(cert.public_key, sha256(message), raw)
+    if scheme == SIG_ECDSA_SECP384R1_SHA384:
+        if cert.key_alg_oid != OID_KEY_EC or cert.key_params_oid != OID_CURVE_P384:
+            return False
+        raw384: list[int] = p384_sig_from_der(signature)
+        if len(raw384) != 96:
+            return False
+        return p384_verify_message(cert.public_key, message, raw384, "sha384")
+    # rsa_pss_rsae_*: an rsaEncryption key, the salt as long as the hash (RFC 8446 4.2.3).
+    if scheme == SIG_RSA_PSS_RSAE_SHA256:
+        return cert.key_alg_oid == OID_KEY_RSA and verify_pss_message(cert.public_key, "sha256", message, signature, 32)
+    if scheme == SIG_RSA_PSS_RSAE_SHA384:
+        return cert.key_alg_oid == OID_KEY_RSA and verify_pss_message(cert.public_key, "sha384", message, signature, 48)
+    if scheme == SIG_RSA_PSS_RSAE_SHA512:
+        return cert.key_alg_oid == OID_KEY_RSA and verify_pss_message(cert.public_key, "sha512", message, signature, 64)
     return False
 
 def cert_key_kind(cert: Certificate) -> int:
@@ -126,26 +145,11 @@ def cert_key_kind(cert: Certificate) -> int:
         return KEY_ED25519
     if cert.key_alg_oid == OID_KEY_EC and cert.key_params_oid == OID_CURVE_P256:
         return KEY_P256
+    if cert.key_alg_oid == OID_KEY_EC and cert.key_params_oid == OID_CURVE_P384:
+        return KEY_P384
+    if cert.key_alg_oid == OID_KEY_RSA:
+        return KEY_RSA
     return KEY_NONE
-
-def _link_signature(child: Certificate, parent: Certificate) -> int:
-    """SIG_OK, SIG_BAD or SIG_UNSUPPORTED for the signature of `child` made by `parent`."""
-    s: int = check_signature_from(child, parent)
-    if s != SIG_UNSUPPORTED:
-        return s
-    if child.sig_alg_oid == OID_SIG_ECDSA_SHA256 or child.sig_alg_oid == OID_SIG_ECDSA_SHA384:
-        if parent.key_alg_oid != OID_KEY_EC or parent.key_params_oid != OID_CURVE_P256:
-            return SIG_UNSUPPORTED
-        raw: list[int] = sig_from_der(child.signature)
-        if len(raw) != 64:
-            return SIG_BAD
-        hn: str = "sha256"
-        if child.sig_alg_oid == OID_SIG_ECDSA_SHA384:
-            hn = "sha384"
-        if ecdsa_verify_message(parent.public_key, child.tbs, raw, hn):
-            return SIG_OK
-        return SIG_BAD
-    return SIG_UNSUPPORTED
 
 class ChainResult:
     def __init__(self, ok: bool, alert: int, error: str):
@@ -165,8 +169,8 @@ def _alert_for(kind: str) -> int:
 
 def verify_chain_with_roots(chain: list[Certificate], roots: list[Certificate], now: int, host: str, usages: list[str]) -> ChainResult:
     """Validate `chain` (leaf first) against `roots` for `host` (empty host: no name check).
-    x509 does the path building and policy checks; every signature in the path is then checked
-    here, because ECDSA links are verified with tigr-p256, which x509 does not use yet."""
+    x509 builds the path and checks every signature and policy on it; a signature it cannot verify
+    fails the chain."""
     leaf: Certificate = chain[0]
     inter: list[Certificate] = []
     i = 1
@@ -174,23 +178,14 @@ def verify_chain_with_roots(chain: list[Certificate], roots: list[Certificate], 
         inter.append(chain[i])
         i = i + 1
     opts: VerifyOptions = VerifyOptions(now, roots, inter)
-    opts.allow_unverified_signatures = True
+    opts.allow_unverified_signatures = False
     opts.dns_name = host
     opts.usages = usages
     res = verify_chain(leaf, opts)
     if not res.ok:
         return ChainResult(False, _alert_for(res.kind), res.error)
-    path: list[Certificate] = res.chain
-    j = 0
-    while j + 1 < len(path):
-        s: int = _link_signature(path[j], path[j + 1])
-        if s == SIG_BAD:
-            return ChainResult(False, ALERT_BAD_CERTIFICATE, "certificate signature check failed")
-        if s == SIG_UNSUPPORTED:
-            return ChainResult(False, ALERT_UNSUPPORTED_CERTIFICATE, "certificate signature algorithm is not supported")
-        j = j + 1
     good: ChainResult = ChainResult(True, 0, "")
-    good.path = path
+    good.path = res.chain
     return good
 
 def spki_sha256(cert: Certificate) -> list[int]:

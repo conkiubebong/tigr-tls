@@ -1,6 +1,6 @@
 # tigr-tls
 
-TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking through `tigr-x509` with a trust store or pinned certificates, and a blocking socket adapter over `tigr-net`. TLS 1.3 only, no RSA. Windows x64 verified; see [platforms](tls/docs/platforms.md).
+TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking through `tigr-x509` against the operating system's roots, your own trust store or pinned certificates, and a blocking socket adapter over `tigr-net`. TLS 1.3 only. RSA and elliptic curve certificates of public servers are verified; there is no revocation checking. Windows x64 verified; see [platforms](tls/docs/platforms.md) and [limits](tls/docs/limits.md).
 
 > **Upgrading from 0.1.1 or older:** those releases let `pinned_spki` be bypassed and let a session ticket skip client authentication. Both are fixed in the source here, not yet in a release. Read [security notes](tls/docs/limits.md#security-notes).
 
@@ -18,9 +18,39 @@ daomai install tigr-p256-0.1.0
 daomai install tigr-ed25519-0.1.7
 daomai install tigr-asn1-0.1.0
 daomai install tigr-x509-0.1.0
-daomai install tigr-net-0.1.1      # only for tls_net
+daomai install tigr-net-0.1.1      # for tls_net, and to choose the system trust store
 daomai install tigr-win32-0.1.0    # for tls_net on Windows, and for the examples
 daomai install tigr-tls
+```
+
+The list above is for the released `tigr-tls`. The source in this repository (public web support) also needs `tigr_rsa` (import `rsa`), `tigr_p384` (import `p384`) and the matching unreleased change of `tigr-x509`. None of these is released yet, so put their checkouts on the build path with `--path`.
+
+## Connect to a public site
+
+Leave `roots` and pins empty and the operating system's roots are used. On Windows:
+
+```tigr
+from tls import ClientConfig
+from tls_net import tls_dial
+from win32.random import random_bytes
+from win32.clock import unix_millis
+
+def main() -> None:
+    cfg = ClientConfig("example.com")
+    cfg.seed = random_bytes(48)
+    cfg.now_ms = unix_millis()
+    t = tls_dial("example.com:443", cfg, 15000)
+    if t.err < 0:
+        print(t.error_text())
+        return
+    t.write_text("HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+    buf: list[u8] = []
+    for i in range(256):
+        buf.append(u8(0))
+    print(t.read(buf, 0, 256))
+    t.close()
+
+main()
 ```
 
 Build natively (`daomai build --release`): under `daomai run` the cryptography is far too slow.

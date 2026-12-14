@@ -3,7 +3,7 @@
 **tigr-tls**: TLS 1.3 (RFC 8446), sans-IO client and server, plus a blocking adapter over tigr-net.
 
 - Distribution: `tigr-tls`. Imports: `tls` (the engine, no sockets) and `tls_net` (the socket adapter).
-- Dependencies: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr-x509` (which brings `tigr-asn1`, `tigr-bytesutil`), and `tigr-net` (which uses `tigr-win32` on Windows) for `tls_net` only.
+- Dependencies: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr_rsa`, `tigr_p384`, `tigr-x509` (which brings `tigr-asn1`, `tigr-bytesutil`), and `tigr-net` (which uses `tigr-win32` on Windows) for `tls_net` and for `tigr_net_sys`. `tigr_rsa` and `tigr_p384` are not released.
 
 ## Capabilities
 
@@ -14,6 +14,7 @@
 | Connection state | `is_handshake_complete`, `has_failed`, `error_message`, `error_alert`, `received_alert`, `alpn_protocol`, `cipher_suite`, `key_exchange_group`, `did_resume`, `peer_certificates`, `server_name`, `export_keying_material`, `take_sessions` | `tls/_conn.tg` |
 | Client settings: trust store, pins, ALPN, suites, groups, resumption sessions, client certificate | `ClientConfig` | `tls/_state.tg` |
 | Server settings: certificates, ALPN, suites, groups, tickets, client authentication | `ServerConfig`, `ServerCert`, `Session` | `tls/_state.tg` |
+| System trust store and PEM bundles | `system_roots`, `load_roots_pem` | `tls/_roots.tg` |
 | Private keys | `ed25519_key`, `p256_key`, `load_private_key_pem` (PKCS#8 Ed25519 and P-256, SEC1 `EC PRIVATE KEY`), `PrivateKey` | `tls/_sig.tg` |
 | Randomness for a connection | `Entropy`, `scripted_entropy` (tests) | `tls/_rand.tg` |
 | Errors and alerts | `TlsError`, `alert_name`, `ALERT_*` | `tls/_wire.tg` |
@@ -27,13 +28,14 @@
 - `tls/_ks.tg`: cipher suites, HKDF-Expand-Label, Derive-Secret, `KeySchedule`, Finished and binders. Imports `hkdf`, `hmac`, `sha2`, `subtle`.
 - `tls/_record.tg`: `RecordReader`, `RecordWriter`, `CipherState` (AEAD record protection, nonces, sequence numbers). Imports `aead`.
 - `tls/_msgs.tg`: handshake message and extension encoding and parsing. No crypto imports.
-- `tls/_sig.tg`: `PrivateKey`, CertificateVerify signing and checking, chain verification. Imports `p256`, `ed25519_api`, `x509`, `asn1`, `pem`, `sha2`.
+- `tls/_sig.tg`: `PrivateKey`, CertificateVerify signing and checking, chain verification. Imports `p256`, `p384`, `rsa`, `ed25519_api`, `x509`, `asn1`, `pem`, `sha2`.
+- `tls/_roots.tg`: system trust anchors (crypt32 on Windows, PEM bundle on Linux). Imports `fs`, `mem`, `tigr_net_sys`, `pem`, `x509`.
 - `tls/_rand.tg`: `Entropy`. Imports `hmac`, `sha2`.
 - `tls/_state.tg`: configuration classes and the shared connection state `Conn`.
 - `tls/_client.tg`, `tls/_server.tg`: the two handshake state machines. Import `x25519`, `p256`, `x509`, and for tickets `aead`.
 - `tls/_conn.tg`: `Connection`, the public engine (record loop, handshake reassembly, key changes, alerts).
 - `tls_net.tg`: imports `tigr_net` and `tls`.
-- `tests/`: `test_rfc8448.tg`, `test_handshake.tg`, `test_protocol.tg`, `test_fuzz.tg`, `benchmarks/bench_tls.tg`, `examples/loopback.tg`, `interop/` (Tigr, Go and rustls programs and the driver), generated throwaway test certificates in `work/fixtures`, `vectors/rfc8448.txt`.
+- `tests/`: `test_rfc8448.tg`, `test_handshake.tg`, `test_protocol.tg`, `test_webpki.tg`, `test_fuzz.tg`, `live/sites.tg`, `benchmarks/bench_tls.tg`, `examples/loopback.tg`, `interop/` (Tigr, Go and rustls programs and the driver), generated throwaway test certificates in `work/fixtures`, `vectors/rfc8448.txt`.
 
 ## Dependencies
 
@@ -43,5 +45,7 @@
 - `tigr-ed25519`: `derive_public_key_bytes`, `sign_bytes`, `verify_bytes`.
 - `tigr-hmac`: `Hmac`, `hmac_sha256`, `hkdf_extract`, `hkdf_expand`.
 - `tigr-sha256`: `sha2.new_hasher`, `sha2.sha256`, `subtle.ct_eq_bytes`.
-- `tigr-x509`: `parse_certificate`, `parse_certificates_pem`, `verify_chain`, `verify_hostname`, `check_signature_from`.
-- `tigr-net` (`tls_net` only): `dial`, `Conn`.
+- `tigr-x509`: `parse_certificate`, `verify_chain`, `verify_hostname` (needs the unreleased version that verifies RSA and ECDSA certificate signatures).
+- `tigr_rsa` (`rsa`): `verify_pss_message`.
+- `tigr_p384` (`p384`): `sig_from_der`, `ecdsa_verify_message`.
+- `tigr-net`: `dial`, `Conn` (`tls_net`), and `tigr_net_sys.SYS_NAME` (`tls`).

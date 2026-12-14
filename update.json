@@ -36,6 +36,10 @@
       }
     }
   },
+  "dependencies": {
+    "tigr_rsa": "",
+    "tigr_p384": ""
+  },
   "imports": [
     "tls",
     "tls_net"

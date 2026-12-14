@@ -1,0 +1,131 @@
+# What ordinary public servers need: RSA and P-384 issuers and server keys, and the system trust
+# store used when the caller configures no anchors. Mostly rejections.
+import sys
+from support import Checker
+from harness import *
+from tls import new_client, new_server, system_roots, load_roots_pem, TlsError
+from tls._sig import verify_message, verify_chain_with_roots, cert_key_kind, KEY_RSA, KEY_P384
+from x509 import Certificate
+
+c = Checker()
+
+# ---- issuers: RSA and P-384 -------------------------------------------------------------------
+def chain_case(name: str, chain: str, root: str, ok: bool, alert: int) -> None:
+    roots: list[Certificate] = load_certs(root)
+    res = verify_chain_with_roots(load_certs(chain), roots, NOW_MS // 1000, "localhost", [])
+    if ok:
+        c.check(name + ": " + res.error, res.ok)
+    else:
+        c.check(name + ": rejected with " + str(alert) + ", got " + str(res.alert) + " " + res.error, not res.ok and res.alert == alert)
+
+chain_case("RSA 2048 issuer, SHA-256", "leaf_rsa256", "ca_rsa", True, 0)
+chain_case("RSA 2048 issuer, SHA-384", "leaf_rsa384", "ca_rsa", True, 0)
+chain_case("RSA 4096 issuer, SHA-512", "leaf_rsa4096", "ca_rsa4096", True, 0)
+chain_case("P-384 issuer", "leaf_p384", "ca_p384", True, 0)
+chain_case("RSA root, P-384 intermediate", "chain_webpki", "ca_rsa", True, 0)
+chain_case("RSA: wrong host", "wronghost_by_rsa", "ca_rsa", False, 42)
+chain_case("RSA: expired", "expired_by_rsa", "ca_rsa", False, 45)
+chain_case("RSA: bad signature", "badsig_by_rsa", "ca_rsa", False, 42)
+chain_case("RSA: untrusted root", "leaf_rsa256", "ca_p256", False, 48)
+chain_case("RSA: root with the same name and another key", "leaf_rsa256", "ca_rsa_impostor", False, 48)
+chain_case("P-384: wrong host", "wronghost_by_p384", "ca_p384", False, 42)
+chain_case("P-384: expired", "expired_by_p384", "ca_p384", False, 45)
+chain_case("P-384: bad signature", "badsig_by_p384", "ca_p384", False, 42)
+chain_case("P-384: untrusted root", "leaf_p384", "ca_rsa", False, 48)
+chain_case("RSA-PSS certificate signature is not supported", "leaf_rsapss", "ca_rsa", False, 43)
+
+# ---- CertificateVerify signatures --------------------------------------------------------------
+rsa_certs: list[Certificate] = load_certs("key_rsa")
+rsa_leaf: Certificate = rsa_certs[0]
+ec_certs: list[Certificate] = load_certs("key_p384")
+ec_leaf: Certificate = ec_certs[0]
+p256_certs: list[Certificate] = load_certs("server_p256")
+msg: list[int] = read_bytes(FIXTURES + "webpki_message.bin")
+other: list[int] = read_bytes(FIXTURES + "webpki_message.bin")
+other[0] = other[0] ^ 1
+
+c.check("RSA key kind", cert_key_kind(rsa_leaf) == KEY_RSA)
+c.check("P-384 key kind", cert_key_kind(ec_leaf) == KEY_P384)
+
+def sig_case(name: str, cert: Certificate, scheme: int, file: str) -> None:
+    sig: list[int] = read_bytes(FIXTURES + file)
+    c.check(name + " accepted", verify_message(cert, scheme, msg, sig))
+    c.check(name + " other message rejected", not verify_message(cert, scheme, other, sig))
+    last: int = len(sig) - 1
+    sig[last] = sig[last] ^ 1
+    c.check(name + " changed signature rejected", not verify_message(cert, scheme, msg, sig))
+
+sig_case("rsa_pss_rsae_sha256", rsa_leaf, 0x0804, "sig_pss256.bin")
+sig_case("rsa_pss_rsae_sha384", rsa_leaf, 0x0805, "sig_pss384.bin")
+sig_case("rsa_pss_rsae_sha512", rsa_leaf, 0x0806, "sig_pss512.bin")
+sig_case("ecdsa_secp384r1_sha384", ec_leaf, 0x0503, "sig_p384.bin")
+c.check("PSS salt shorter than the hash rejected", not verify_message(rsa_leaf, 0x0804, msg, read_bytes(FIXTURES + "sig_pss256_salt20.bin")))
+c.check("PSS under another hash rejected", not verify_message(rsa_leaf, 0x0805, msg, read_bytes(FIXTURES + "sig_pss256.bin")))
+c.check("PKCS#1 signature as PSS rejected", not verify_message(rsa_leaf, 0x0804, msg, read_bytes(FIXTURES + "sig_pkcs1.bin")))
+c.check("PKCS#1 scheme rejected", not verify_message(rsa_leaf, 0x0401, msg, read_bytes(FIXTURES + "sig_pkcs1.bin")))
+c.check("P-384 with SHA-256 rejected", not verify_message(ec_leaf, 0x0503, msg, read_bytes(FIXTURES + "sig_p384_sha256.bin")))
+c.check("P-384 signature under an RSA key rejected", not verify_message(rsa_leaf, 0x0503, msg, read_bytes(FIXTURES + "sig_p384.bin")))
+c.check("PSS signature under a P-384 key rejected", not verify_message(ec_leaf, 0x0804, msg, read_bytes(FIXTURES + "sig_pss256.bin")))
+c.check("P-256 key with the P-384 scheme rejected", not verify_message(p256_certs[0], 0x0503, msg, read_bytes(FIXTURES + "sig_p384.bin")))
+
+# a server that announces a PKCS#1 scheme in CertificateVerify
+def forged_case(name: str, scheme: int, alert: int) -> None:
+    sc = server_config("server_p256", "server_p256", 20)
+    sc.test_signature = [1, 2, 3]
+    sc.test_signature_scheme = scheme
+    cl = new_client(client_config("localhost", "ca_p256", 21))
+    sv = new_server(sc)
+    pump(cl, sv)
+    c.check(name, cl.has_failed() and cl.error_alert() == alert)
+
+forged_case("CertificateVerify with PKCS#1: illegal_parameter", 0x0401, 47)
+forged_case("CertificateVerify with an unoffered scheme: illegal_parameter", 0x0201, 47)
+forged_case("CertificateVerify with a PSS scheme for a P-256 key: decrypt_error", 0x0804, 51)
+
+# ---- handshakes against RSA and P-384 issuers -------------------------------------------------
+def shake(chain: str, root: str, host: str, alert: int) -> None:
+    cl = new_client(client_config(host, root, 30))
+    sv = new_server(server_config(chain, chain, 31))
+    pump(cl, sv)
+    if alert == 0:
+        c.check("handshake " + chain + ": " + cl.error_message(), cl.is_handshake_complete())
+    else:
+        c.check("handshake " + chain + " rejected: " + cl.error_message(), not cl.is_handshake_complete() and cl.error_alert() == alert)
+
+shake("leaf_rsa256", "ca_rsa", "localhost", 0)
+shake("leaf_p384", "ca_p384", "localhost", 0)
+shake("leaf_rsa256", "ca_rsa", "example.org", 42)
+shake("leaf_rsa256", "ca_p384", "localhost", 48)
+
+# ---- default anchors: the system store --------------------------------------------------------
+def no_anchor(tag: int, system: bool, names: bool, alert: int, what: str) -> None:
+    cc = client_config("localhost", "ca_p256", tag)
+    cc.roots = []
+    cc.use_system_roots = system
+    cc.check_hostname = names
+    cl = new_client(cc)
+    sv = new_server(server_config("server_p256", "server_p256", tag + 1))
+    pump(cl, sv)
+    c.check(what + ": " + cl.error_message(), not cl.is_handshake_complete() and cl.error_alert() == alert)
+
+no_anchor(40, True, True, 48, "a private CA is not in the system store")
+no_anchor(42, False, True, 46, "system roots switched off and nothing configured")
+no_anchor(44, True, False, 46, "system roots are not used without the name check")
+
+found: list[Certificate] = system_roots()
+c.check("the system store has roots", len(found) > 0)
+print("system roots loaded: " + str(len(found)))
+
+def pem_fails(data: list[int], what: str) -> None:
+    failed = False
+    try:
+        load_roots_pem(data)
+    except TlsError as e:
+        failed = True
+    c.check(what, failed)
+
+pem_fails([], "empty bundle fails")
+pem_fails([104, 105], "bundle without a certificate fails")
+c.check("PEM bundle loads", len(load_roots_pem(read_bytes(FIXTURES + "ca_rsa.pem"))) == 1)
+
+sys.exit(c.finish())

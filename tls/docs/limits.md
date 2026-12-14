@@ -5,6 +5,8 @@
 These follow from the code as it is now.
 
 - **Reusing a seed is still unsafe.** Everything random in a connection comes from `cfg.seed`. A server also mixes the ClientHello and `now_ms` into it, so a reused seed does not repeat its random values for a different ClientHello. A replayed ClientHello at the same `now_ms` still gets the same answer, and anyone who learns a seed can compute the keys of every connection made with it. A client mixes in nothing: the same seed gives the same client random and ephemeral key. Set a new `seed` before every `new_server`, `tls_accept` and `new_client`.
+- **No revocation checking.** Neither CRL nor OCSP is consulted: a revoked certificate that is still within its validity is accepted. `https://revoked-rsa-dv.ssl.com` connects.
+- **Unaudited verification code.** `tigr_rsa`, `tigr_p384`, `tigr-p256` and the X.509 code have not been audited.
 - **`insecure_skip_verify` ignores pins** as well as roots.
 - **Server name on resumption.** A server does not compare the SNI of a resumed connection with the one the ticket was issued for. Give virtual hosts that must stay apart different ticket keys.
 
@@ -24,8 +26,10 @@ Releases 0.1.0 and 0.1.1 have these faults:
 | Protocol | TLS 1.3 only, client and server. Records fragmented to 2^14, handshake messages reassembled across records, middlebox compatibility mode (`legacy_session_id`, dummy ChangeCipherSpec), HelloRetryRequest (both roles, cookies accepted from servers), KeyUpdate (both directions, automatic after 2^22 records), NewSessionTicket, close_notify and alerts, the exporter of section 7.5 |
 | Cipher suites | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` (ChaCha20 first by default: it is the fastest in Tigr) |
 | Key exchange | X25519 and secp256r1 |
-| Signatures | `ed25519` and `ecdsa_secp256r1_sha256` in CertificateVerify, for server and client certificates |
-| Certificates | Chains checked by `tigr-x509`; Ed25519 and ECDSA P-256 (SHA-256 and SHA-384) signatures on the chosen path |
+| Server CertificateVerify | `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` (salt as long as the hash) |
+| Client CertificateVerify, and what a Tigr server signs with | `ed25519` and `ecdsa_secp256r1_sha256` |
+| Certificate signatures | Ed25519; RSA PKCS#1 v1.5 with SHA-256, 384, 512 (2048 to 4096 bit); ECDSA with P-256 (SHA-256, 384) and P-384 (SHA-256, 384, 512). Checked by `tigr-x509` |
+| Trust | the operating system's roots, your own roots, leaf or public key pins |
 | Names | SNI, certificate choice by SNI on the server, ALPN on both sides |
 | Resumption | Stateless tickets, PSK with ephemeral Diffie-Hellman (`psk_dhe_ke`) |
 | Client authentication | Yes |
@@ -35,21 +39,25 @@ Handshake messages above 256 KiB are rejected. At most 1 MiB of plaintext can be
 ## Not supported
 
 - **TLS 1.2 or lower.** A deliberate choice: there is no downgrade path.
-- **RSA.** Servers with an RSA certificate or CertificateVerify cannot be verified, and the client does not offer those schemes. Most public web chains include RSA, so the module is for private PKI, pinned services and ECDSA or Ed25519 chains. P-384 and P-521 certificates are not supported either.
+- RSA-PSS or SHA-1 certificate signatures, `rsa_pss_pss_*`, P-521, RSA keys below 2048 or above 4096 bits.
+- Key exchange over secp384r1, secp521r1 or FFDHE: a server that accepts nothing but those cannot be reached.
 - 0-RTT, post-handshake client authentication, `record_size_limit`, certificate compression, OCSP stapling, Signed Certificate Timestamps, Encrypted ClientHello, post-quantum hybrid groups (rustls offers one first, which costs a HelloRetryRequest round trip).
 - Protection against ticket replay beyond the lifetime check.
 
 ## Other limits
 
-- **Chain signatures are checked in two places.** `tigr-x509` 0.1.0 verifies only Ed25519 links, so `tigr-tls` runs `verify_chain` with `allow_unverified_signatures` and then checks every signature of the chosen path itself (ECDSA with `tigr-p256`). x509 chooses the path before the ECDSA signatures are checked, so a deliberately ambiguous set of intermediates (same subject, only one validly signed) can make a valid chain fail. A bad signature on the chosen path is refused.
 - **Constant time.** The record and handshake logic branches on public data only. The primitives underneath have the limits documented in `tigr-aead` (AES indexes a table by secret bytes), `tigr-p256` and `tigr-x25519`. None of it was measured on hardware.
 - **Memory.** Secrets are ordinary lists and are not wiped.
 - **Blocking adapter.** `tls_net` handles one connection per object, see [many connections](sockets.md#many-connections).
 - **Speed.** Far below native libraries, see [performance](testing.md#performance).
 
-## What tigr-x509 could still provide
+## System roots
 
-1. ECDSA (P-256, SHA-256 and SHA-384) verification in `check_signature`, so `verify_chain` can choose paths by signature and `allow_unverified_signatures` is no longer needed.
-2. `tigr-tls` depends on `tigr-x509` 0.1.0, which issues Ed25519 certificates only. Version 0.1.1 adds P-256 issuance, which many clients need; this module has not been tested with it.
-3. Checking at parse time that an EC public key lies on the curve (`tigr-p256.parse_public_key` does).
-4. Later, an RSA module (PKCS#1 v1.5 and PSS) and P-384, for the public web PKI.
+- **Windows fills its store on demand.** A root that no Windows program has needed yet can be missing, and then the server is refused with `certificate signed by unknown authority`.
+- Distrust that Windows records other than as a certificate in the `Disallowed` store or a usage restriction (hash lists, "distrusted after" dates) is not applied.
+- The roots are loaded once per process: a change of the system store needs a restart.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` are not read.
+
+## Not yet done
+
+`tigr-x509` could check at parse time that an EC public key lies on the curve (`tigr-p256.parse_public_key` does).

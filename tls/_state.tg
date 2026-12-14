@@ -61,6 +61,8 @@ class ClientConfig:
         self.suites: list[int] = [0x1303, 0x1301, 0x1302]
         self.groups: list[int] = [GROUP_X25519, GROUP_SECP256R1]
         self.roots: list[Certificate] = []
+        # With no roots and no pins: trust the operating system's roots (needs check_hostname).
+        self.use_system_roots = True
         self.pinned_certs: list[list[int]] = []
         self.pinned_spki: list[list[int]] = []
         self.now_ms = 0

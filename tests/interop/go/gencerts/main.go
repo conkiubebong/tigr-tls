@@ -144,5 +144,6 @@ func main() {
 	leaf("server_p256_by_ed", "ecdsa", er, ek, []string{"localhost"}, zero, zero, false)
 	pr, pk := ca("ca_mixed_p256", "ecdsa")
 	leaf("server_ed_by_p256", "ed25519", pr, pk, []string{"localhost"}, zero, zero, false)
+	webpki()
 	fmt.Println("wrote", out)
 }

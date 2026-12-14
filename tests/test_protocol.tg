@@ -94,11 +94,16 @@ c.check("hrr done", cl.is_handshake_complete() and sv.is_handshake_complete())
 c.check("hrr group", cl.key_exchange_group() == GROUP_SECP256R1)
 
 # ---- pinning and verification modes --------------------------------------------------------
-leaf_der = load_chain("server_p256")[0]
+def first_der(name: str) -> list[int]:
+    # DaoMai 0.2.11 miscompiles indexing a temporary list (`f()[0]` traps): keep the list in a variable.
+    chain: list[list[int]] = load_chain(name)
+    return chain[0]
+
+leaf_der = first_der("server_p256")
 sc = server_config("untrusted_p256", "untrusted_p256", 62)
 cc = client_config("localhost", "ca_p256", 63)
 cc.roots = []
-cc.pinned_certs = [sha256(load_chain("untrusted_p256")[0])]
+cc.pinned_certs = [sha256(first_der("untrusted_p256"))]
 cl = new_client(cc)
 sv = new_server(sc)
 pump(cl, sv)
@@ -114,6 +119,7 @@ c.check("wrong pin rejected", cl.has_failed() and cl.error_alert() == 42)
 
 cc = client_config("localhost", "ca_p256", 66)
 cc.roots = []
+cc.use_system_roots = False
 cl = new_client(cc)
 sv = new_server(server_config("server_p256", "server_p256", 67))
 pump(cl, sv)
@@ -232,7 +238,8 @@ cl.key_update(False)
 cl.write([1, 2, 3])
 pump(cl, sv)
 c.check("data after second KeyUpdate", sv.read() == [1, 2, 3])
-c.check("key update changed secret", cl.traffic_secrets()[2] != before[2])
+after = cl.traffic_secrets()
+c.check("key update changed secret", after[2] != before[2])
 sv.key_update(False)
 sv.write([5])
 pump(cl, sv)
@@ -244,14 +251,16 @@ cl = p[0]
 sv = p[1]
 pump(cl, sv)
 cl.c.key_update_limit = 3
-secret0 = cl.traffic_secrets()[2]
+secrets0 = cl.traffic_secrets()
+secret0 = secrets0[2]
 n = 0
 while n < 10:
     cl.write([n])
     pump(cl, sv)
     n = n + 1
 c.check("automatic KeyUpdate keeps the data flowing", sv.read() == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
-c.check("automatic KeyUpdate rotated the secret", cl.traffic_secrets()[2] != secret0)
+secrets1 = cl.traffic_secrets()
+c.check("automatic KeyUpdate rotated the secret", secrets1[2] != secret0)
 c.check("automatic KeyUpdate: server still sends", True)
 sv.write([42])
 pump(cl, sv)
@@ -467,10 +476,11 @@ def pin_case(name: str, chain: str, key: str, extra: list[int], roots: str, pin:
         c.check(name, cl.has_failed() and cl.error_alert() == 42 and not cl.is_handshake_complete())
 
 def spki_of(name: str, i: int) -> list[int]:
-    return sha256(parse_certificate(load_chain(name)[i]).spki)
+    chain: list[list[int]] = load_chain(name)
+    return sha256(parse_certificate(chain[i]).spki)
 
 pin_case("appended pinned certificate, no roots: rejected", "untrusted_p256", "untrusted_p256", leaf_der, "", spki, False)
-pin_case("appended pinned certificate, with roots: rejected", "server_p256", "server_p256", load_chain("untrusted_p256")[0], "ca_p256", spki_of("untrusted_p256", 0), False)
+pin_case("appended pinned certificate, with roots: rejected", "server_p256", "server_p256", first_der("untrusted_p256"), "ca_p256", spki_of("untrusted_p256", 0), False)
 pin_case("intermediate pin without roots: rejected", "chain_p256", "chain_leaf_p256", [], "", spki_of("chain_p256", 1), False)
 pin_case("intermediate pin with roots: accepted", "chain_p256", "chain_leaf_p256", [], "ca_p256", spki_of("chain_p256", 1), True)
 pin_case("trust anchor pin with roots: accepted", "server_p256", "server_p256", [], "ca_p256", spki_of("ca_p256", 0), True)
@@ -565,7 +575,7 @@ client_resume_case("unproven chain, strict client", cc, client_config("localhost
 
 cc = client_config("localhost", "ca_p256", 168)
 second = client_config("localhost", "ca_p256", 169)
-second.pinned_certs = [sha256(load_chain("untrusted_p256")[0])]
+second.pinned_certs = [sha256(first_der("untrusted_p256"))]
 client_resume_case("session outside the pins", cc, second, server_config("server_p256", "server_p256", 170), False, False)
 
 second = client_config("localhost", "ca_p256", 171)

@@ -10,17 +10,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Interop
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Target linux-x64 -Interop   # WSL Debian
 ```
 
-The first run installs the released dependencies into `work/env` (`daomai install`). The tests need Go once, to generate throwaway test certificates (`work/fixtures`, never committed). The interop run also needs the Go and rustls programs built, see below. Pass `-Daomai <path>` when `daomai` is not on `PATH`.
+The first run installs the released dependencies into `work/env` (`daomai install`); `tigr_x509`, `tigr_rsa` and `tigr_p384` must be checked out next to this repository. The tests need Go once, to generate throwaway test certificates (`work/fixtures`, never committed). The interop run also needs the Go and rustls programs built, see below. Pass `-Daomai <path>` when `daomai` is not on `PATH`.
 
 | Test | What it covers | Result (Windows x64 and Linux x64) |
 | --- | --- | --- |
 | `tests/test_rfc8448.tg` | RFC 8448 sections 3 (simple 1-RTT), 5 (HelloRetryRequest) and 7 (compatibility mode): client and server each produce every record of the trace byte for byte and derive the same secrets; the PSK binder and early secret of section 4 | 78 checks |
 | `tests/test_handshake.tg` | In-process handshakes over Go-made certificates: Ed25519 and P-256 leaves, three level chains, mixed chains, IP literal host; expired, wrong host, untrusted and wrong type of root, with the right alert | 52 checks |
 | `tests/test_protocol.tg` | Suites by groups with 40 kB of data, ALPN, HelloRetryRequest, pinning (verified path only), fail closed, insecure mode, SNI selection, resumption (with client authentication and the client's trust settings), KeyUpdate, close_notify, client authentication, exporter, one byte at a time, hostile input, reused server seed | 119 checks |
-| `tests/test_fuzz.tg` | Mutated and truncated ClientHello, mutated ServerHello, random garbage to both roles, mutated certificates: no trap, never an accepted handshake | 912 checks |
+| `tests/test_webpki.tg` | RSA and P-384 issuers (wrong host, expired, bad signature, untrusted root), RSA-PSS and P-384 CertificateVerify signatures with their rejections, the system root fallback and when it is refused | 51 checks |
+| `tests/test_fuzz.tg` | Mutated and truncated ClientHello, mutated ServerHello, random garbage to both roles, mutated certificates: no trap, never an accepted handshake | 926 checks |
 | `tests/interop/run_interop.ps1` | Live loopback against Go `crypto/tls` (Go 1.27.4) and rustls 0.23.49, both directions | 105 cases |
 
 The tests do not cover the remaining [security notes](limits.md#security-notes).
+
+## Public servers
+
+`tests/live/sites.tg` connects to public HTTPS servers with the default settings and then checks that wrong expectations fail (wrong name, a clock 20 years ahead, an unrelated root). It needs the network, so `run_tests.ps1` does not run it. Build it with `tests/interop/os_windows` (or `os_linux`) and `tests/interop` on the path; `@tigr HOST...` checks other hosts.
+
+## Compiler note
+
+DaoMai 0.2.11 miscompiles indexing a temporary list (`f()[0]` of a `list[list[int]]` traps with "use after free"); 0.2.7 does not. The tests keep such results in a variable. With `--mem-debug`, `test_protocol` built by 0.2.11 also traps (`unique value has other owners`), including with the sources from before the public web work; 0.2.7 does not.
 
 ## Interop matrix
 

@@ -1,0 +1,202 @@
+"""The trusted roots of the operating system, as trust anchors for a client.
+
+Which system is asked is decided at build time by `tigr_net_sys` (the same selection tigr_net
+uses): Windows by default, Linux when the program brings the Linux `tigr_net_sys.tg`.
+
+Windows: the ROOT system store of the current user (which includes the machine roots), read through
+crypt32. Left out: certificates that are also in the Disallowed store, certificates whose usage the
+system restricts to something other than server authentication, and certificates x509 cannot parse.
+Linux: the first of the usual PEM bundles under /etc.
+
+Every failure raises TlsError: a client that cannot load roots must not connect.
+"""
+
+import fs
+import mem
+from tigr_net_sys import SYS_NAME
+from pem import decode_all, PemError
+from x509 import Certificate, parse_certificate, X509Error, OID_EKU_SERVER_AUTH, OID_EKU_ANY
+from ._wire import TlsError, ALERT_INTERNAL_ERROR
+
+@extern("C", dll="crypt32.dll", name="CertOpenSystemStoreW")
+def _w_open_store(prov: int, name: int) -> int:
+    pass
+
+@extern("C", dll="crypt32.dll", name="CertEnumCertificatesInStore")
+def _w_enum(store: int, prev: int) -> int:
+    pass
+
+@extern("C", dll="crypt32.dll", name="CertCloseStore")
+def _w_close_store(store: int, flags: u32) -> i32:
+    pass
+
+@extern("C", dll="crypt32.dll", name="CertGetEnhancedKeyUsage")
+def _w_usage(context: int, flags: u32, usage: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetLastError")
+def _w_last_error() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetLastError")
+def _w_set_last_error(code: u32) -> None:
+    pass
+
+_X509_ASN_ENCODING: int = 1
+_CRYPT_E_NOT_FOUND: int = 0x80092004
+_MAX_CERT_BYTES: int = 65536
+_MAX_USAGE_BYTES: int = 65536
+_NAME_BYTES: int = 64
+
+_CACHE: list[Certificate] = []
+
+def _fail(why: str) -> TlsError:
+    return TlsError(ALERT_INTERNAL_ERROR, "could not load the system trust store: " + why)
+
+def _open(name: str) -> int:
+    buf: int = mem.alloc(_NAME_BYTES)
+    i = 0
+    while i < len(name):
+        mem.write_u8(buf + 2 * i, ord(name[i]))
+        mem.write_u8(buf + 2 * i + 1, 0)
+        i = i + 1
+    mem.write_u8(buf + 2 * i, 0)
+    mem.write_u8(buf + 2 * i + 1, 0)
+    store: int = _w_open_store(0, buf)
+    mem.free(buf)
+    if store == 0:
+        raise _fail("cannot open the Windows " + name + " store")
+    return store
+
+def _context_der(context: int) -> list[int]:
+    """The DER bytes of a CERT_CONTEXT (64 bit layout), or [] when it holds no X.509 certificate."""
+    out: list[int] = []
+    encoding: int = mem.read_u32(context)
+    data: int = mem.read_u64(context + 8)
+    size: int = mem.read_u32(context + 16)
+    if (encoding & _X509_ASN_ENCODING) == 0 or data == 0 or size <= 0 or size > _MAX_CERT_BYTES:
+        return out
+    i = 0
+    while i < size:
+        out.append(mem.read_u8(data + i))
+        i = i + 1
+    return out
+
+def _c_text(address: int) -> str:
+    chars: list[str] = []
+    i = 0
+    while i < 128:
+        b: int = mem.read_u8(address + i)
+        if b == 0:
+            break
+        chars.append(chr(b))
+        i = i + 1
+    return "".join(chars)
+
+def _server_auth_allowed(context: int) -> bool:
+    """What Windows says the certificate may be used for (its extension combined with the store's
+    restriction). Anything unclear counts as not allowed."""
+    size_at: int = mem.alloc(4)
+    mem.write_u32(size_at, 0)
+    if int(_w_usage(context, u32(0), 0, size_at)) == 0:
+        mem.free(size_at)
+        return False
+    size: int = mem.read_u32(size_at)
+    if size < 16 or size > _MAX_USAGE_BYTES:
+        mem.free(size_at)
+        return False
+    usage: int = mem.alloc(size)
+    _w_set_last_error(u32(0))
+    allowed = False
+    if int(_w_usage(context, u32(0), usage, size_at)) != 0:
+        count: int = mem.read_u32(usage)
+        if count == 0:
+            # No list at all: good for every use only when Windows says there is no restriction.
+            allowed = int(_w_last_error()) == _CRYPT_E_NOT_FOUND
+        else:
+            names: int = mem.read_u64(usage + 8)
+            i = 0
+            while i < count:
+                oid: str = _c_text(mem.read_u64(names + 8 * i))
+                if oid == OID_EKU_SERVER_AUTH or oid == OID_EKU_ANY:
+                    allowed = True
+                i = i + 1
+    mem.free(usage)
+    mem.free(size_at)
+    return allowed
+
+def _disallowed_ders() -> list[list[int]]:
+    store: int = _open("Disallowed")
+    out: list[list[int]] = []
+    context: int = _w_enum(store, 0)
+    while context != 0:
+        der: list[int] = _context_der(context)
+        if len(der) > 0:
+            out.append(der)
+        context = _w_enum(store, context)
+    _w_close_store(store, u32(0))
+    return out
+
+def _windows_roots() -> list[Certificate]:
+    banned: list[list[int]] = _disallowed_ders()
+    store: int = _open("ROOT")
+    out: list[Certificate] = []
+    context: int = _w_enum(store, 0)
+    while context != 0:
+        der: list[int] = _context_der(context)
+        usable: bool = len(der) > 0 and _server_auth_allowed(context)
+        if usable:
+            for bad in banned:
+                if bad == der:
+                    usable = False
+        if usable:
+            try:
+                out.append(parse_certificate(der))
+            except X509Error as e:
+                usable = False      # one certificate x509 cannot read is simply not an anchor
+        context = _w_enum(store, context)
+    _w_close_store(store, u32(0))
+    return out
+
+def load_roots_pem(data: list[int]) -> list[Certificate]:
+    """Trust anchors from a PEM bundle. Blocks that are not certificates and certificates x509
+    cannot parse are skipped; a bundle without any usable certificate raises TlsError."""
+    out: list[Certificate] = []
+    try:
+        for block in decode_all(data):
+            if block.type != "CERTIFICATE":
+                continue
+            try:
+                out.append(parse_certificate(block.data))
+            except X509Error as e:
+                continue
+    except PemError as pe:
+        raise _fail("malformed PEM bundle")
+    if len(out) == 0:
+        raise _fail("no usable certificate in the PEM bundle")
+    return out
+
+def _linux_roots() -> list[Certificate]:
+    # Debian, Ubuntu, Alpine, Arch; Fedora and RHEL; openSUSE; others.
+    for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"]:
+        if fs.exists(path):
+            return load_roots_pem(fs.read_bytes(path))
+    raise _fail("no certificate bundle found under /etc")
+
+def system_roots() -> list[Certificate]:
+    """The operating system's trust anchors, loaded once per process (a later change of the system
+    store is seen after a restart). Raises TlsError when they cannot be loaded or there are none."""
+    if len(_CACHE) == 0:
+        found: list[Certificate] = []
+        if SYS_NAME == "windows":
+            found = _windows_roots()
+        elif SYS_NAME == "linux":
+            found = _linux_roots()
+        if len(found) == 0:
+            raise _fail("it holds no usable root for server authentication")
+        for cert in found:
+            _CACHE.append(cert)
+    out: list[Certificate] = []
+    for c in _CACHE:
+        out.append(c)
+    return out

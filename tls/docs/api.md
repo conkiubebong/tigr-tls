@@ -11,7 +11,8 @@ Bytes are `list[int]` (0 to 255) unless a signature says `list[u8]`.
 | `server_name` | the argument | SNI (not sent for an IP literal) and the name checked in the certificate |
 | `seed` | empty | at least 32 secure random bytes, [required](getting-started.md#randomness-and-time) |
 | `now_ms` | 0 | wall clock, Unix milliseconds |
-| `roots` | empty | trusted `x509.Certificate` objects |
+| `roots` | empty | trusted `x509.Certificate` objects; empty (and no pins) means the [system roots](certificates.md#system-roots) |
+| `use_system_roots` | `True` | allow that fallback |
 | `pinned_certs`, `pinned_spki` | empty | SHA-256 pins, see [trust](certificates.md#what-a-client-trusts) |
 | `check_hostname` | `True` | match the certificate against `server_name` |
 | `insecure_skip_verify` | `False` | accept any certificate (tests only) |
@@ -78,6 +79,13 @@ Both classes also have `test_*` fields and `use_test_entropy`. They replay the R
 | `PrivateKey` | a signing key: `kind` (`KEY_ED25519` or `KEY_P256`), `secret`, `public` |
 | `ed25519_key(seed)`, `p256_key(scalar)` | make one from 32 bytes |
 | `load_private_key_pem(data)` | PKCS#8 (Ed25519, P-256) or SEC1 `EC PRIVATE KEY` |
+
+## Trust anchors
+
+| Name | Meaning |
+| --- | --- |
+| `system_roots()` | the operating system's roots; raises `TlsError` when there are none |
+| `load_roots_pem(data)` | the certificates of a PEM bundle; raises `TlsError` when there are none |
 
 ## Errors and constants
 
