@@ -1,6 +1,10 @@
 {
   "name": "tigr_tls",
   "description": "TLS 1.3: sans-IO client and server handshake, record layer and certificate verification.",
+  "summary": "TLS 1.3 (RFC 8446) sans-IO client and server handshake and record layer with certificate checks via tigr_x509, plus a blocking socket adapter.",
+  "domain": "networking",
+  "use_when": "Use it to secure a connection with TLS 1.3 or build HTTPS clients; it does not support TLS 1.2 and older.",
+  "keywords": ["tls", "tls 1.3", "ssl", "https", "handshake", "rfc 8446", "certificate", "secure socket"],
   "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
