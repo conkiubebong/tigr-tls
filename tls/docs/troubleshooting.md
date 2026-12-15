@@ -10,7 +10,7 @@
 | `could not load the system trust store: ...` | see [system roots](certificates.md#system-roots) |
 | `certificate signed by unknown authority` for a public site on Windows | the root may not be [in the store yet](limits.md#system-roots) |
 | `peer sent alert protocol_version` | the server speaks only TLS 1.2 or lower |
-| `certificate verification failed: ...` | the chain was refused by `tigr-x509`; the text says why. Check `now_ms`: with 0 or a wrong clock certificates look not yet valid or expired |
+| `certificate verification failed: ...` | the chain was refused by `tigr_x509`; the text says why. Check `now_ms`: with 0 or a wrong clock certificates look not yet valid or expired |
 | `server certificate does not match any pin` | wrong pin |
 | `no server certificate configured` | `add_certificate` was not called |
 | `no certificate usable with the client's signature algorithms` | the client accepts neither Ed25519 nor ECDSA P-256 signatures, the only ones a Tigr server makes |
@@ -24,4 +24,4 @@
 
 **It is very slow.** Build natively with `daomai build --release`, not `daomai run`. Even then a handshake takes tens to hundreds of milliseconds, see [performance](testing.md#performance).
 
-**`import` fails.** `daomai install tigr-tls` does not install the dependencies; follow the [install list](../../README.md#install).
+**`import` fails.** `daomai install tigr_tls` does not install the dependencies; follow the [install list](../../README.md#install).

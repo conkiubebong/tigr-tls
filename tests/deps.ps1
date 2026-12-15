@@ -1,6 +1,6 @@
-# Installs the released dependencies of tigr-tls into work/env (windows-x64) or work/env-linux (linux-x64)
+# Installs the released dependencies of tigr_tls into work/env (windows-x64) or work/env-linux (linux-x64)
 # with `daomai install`. Dot-source it: . tests/deps.ps1; Ensure-Deps -Root $root -Target $Target -Daomai $daomai
-$script:DepList = @('tigr-bytesutil-0.1.5', 'tigr-sha256-0.2.1', 'tigr-hmac-0.1.0', 'tigr-aead-0.1.0', 'tigr-x25519-0.1.0', 'tigr-p256-0.1.0', 'tigr-ed25519-0.1.7', 'tigr-asn1-0.1.0', 'tigr-net-0.1.1', 'tigr-win32-0.1.0')
+$script:DepList = @('tigr_bytesutil-0.2.0', 'tigr_sha256-0.4.0', 'tigr_hmac-0.2.0', 'tigr_aead-0.2.0', 'tigr_x25519-0.2.0', 'tigr_p256-0.2.0', 'tigr_ed25519-0.2.0', 'tigr_asn1-0.2.0', 'tigr_net-0.3.0', 'tigr_win32-0.2.0')
 # Needed from sibling checkouts: the RSA and P-384 verifiers have no release yet, and x509 needs the
 # unreleased change that verifies certificate signatures with them.
 $script:Siblings = @('tigr_x509', 'tigr_rsa', 'tigr_p384')
@@ -13,24 +13,24 @@ function Get-ModulesDir([string]$Root, [string]$Target) {
 function Ensure-Deps([string]$Root, [string]$Target, [string]$Daomai) {
     $mods = Get-ModulesDir $Root $Target
     $envDir = Split-Path $mods -Parent
-    if (-not (Test-Path (Join-Path $mods 'tigr-win32'))) {
+    if (-not (Test-Path (Join-Path $mods 'tigr_win32'))) {
         New-Item -ItemType Directory -Force $envDir | Out-Null
         Push-Location $envDir
         try {
             foreach ($d in $script:DepList) {
-                & $Daomai install $d | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw "daomai install $d failed" }
+                & $Daomai install -y $d | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "daomai install -y $d failed" }
             }
         } finally { Pop-Location }
     }
     if ($Target -like 'linux*') {
-        # tigr-ed25519 0.1.7 does not build for linux-x64 (its SHA-512 uses u64 shifts, rotations and division that the
-        # Linux back end rejects). Until it is fixed, the Linux checks use its SHA-512 from tigr-sha256 instead.
-        $f = Join-Path $mods 'tigr-ed25519\sha512.tg'
+        # tigr_ed25519 0.1.7 does not build for linux-x64 (its SHA-512 uses u64 shifts, rotations and division that the
+        # Linux back end rejects). Until it is fixed, the Linux checks use its SHA-512 from tigr_sha256 instead.
+        $f = Join-Path $mods 'tigr_ed25519\sha512.tg'
         $text = [IO.File]::ReadAllText($f)
         if ($text -notmatch 'from sha2 import sha512') {
             [IO.File]::WriteAllText($f, "from sha2 import sha512`n", (New-Object Text.UTF8Encoding($false)))
-            Write-Host 'patched the local copy of tigr-ed25519 (work/env-linux only): SHA-512 from tigr-sha256'
+            Write-Host 'patched the local copy of tigr_ed25519 (work/env-linux only): SHA-512 from tigr_sha256'
         }
     }
     return $mods
@@ -45,7 +45,7 @@ function Get-PathArgs([string]$Root, [string]$Target, [string]$Mods) {
         $paths += @('--path', $full)
     }
     # An x509 release installed by an earlier run must not shadow the checkout.
-    foreach ($d in Get-ChildItem $Mods -Directory | Where-Object { $_.Name -ne 'tigr-x509' }) { $paths += @('--path', $d.FullName) }
+    foreach ($d in Get-ChildItem $Mods -Directory | Where-Object { $_.Name -ne 'tigr_x509' }) { $paths += @('--path', $d.FullName) }
     return $paths
 }
 function Ensure-Fixtures([string]$Root) {

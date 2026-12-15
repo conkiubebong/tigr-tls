@@ -34,7 +34,7 @@ def check_as(host: str, expect: str, shift_ms: int, roots: list[Certificate]) ->
         print("FAIL " + host + ": " + t.error_text())
         return False
     took: int = os_unix_ms() - started
-    w: int = t.write_text("HEAD / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: tigr-tls-live\r\nConnection: close\r\n\r\n")
+    w: int = t.write_text("HEAD / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: tigr_tls-live\r\nConnection: close\r\n\r\n")
     buf: list[u8] = []
     i = 0
     while i < 512:

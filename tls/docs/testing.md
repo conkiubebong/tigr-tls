@@ -57,7 +57,7 @@ cd tests/interop/rust && cargo build --release                                  
 
 `tests/benchmarks/bench_tls.tg`, built with `tests/interop/build.ps1 -Source tests/benchmarks/bench_tls.tg`. The numbers below were recorded with a native release build of DaoMai 0.2.4, both ends in one process, so each is client plus server work. Reference rows come from `tests/interop/go/bench` (Go 1.27.4) and `rtls_bench` (rustls 0.23.49, ring) on the same machine with an in-memory transport.
 
-| Measure | tigr-tls Windows x64 | tigr-tls Linux x64 (WSL) | Go crypto/tls | rustls |
+| Measure | tigr_tls Windows x64 | tigr_tls Linux x64 (WSL) | Go crypto/tls | rustls |
 | --- | --- | --- | --- | --- |
 | Full handshake, P-256 certificate, X25519, ChaCha20-Poly1305 | 264 ms | 177 ms | 1.04 ms (default suite) | 2.5 ms |
 | Full handshake, P-256 certificate, X25519, AES-128-GCM | 265 ms | 187 ms | | 2.5 ms |
@@ -70,4 +70,4 @@ cd tests/interop/rust && cargo build --release                                  
 | Records, AES-256-GCM | 2.4 MB/s | 1.8 MB/s | | 764 MB/s |
 | The AEAD alone (ChaCha20-Poly1305 / AES-256-GCM), same records | 8.4 / 3.2 MB/s | 6.5 / 2.7 MB/s | | |
 
-Where the time went in that measurement: a P-256 handshake spent about 160 ms in the client's two ECDSA verifications (`tigr-p256` verify was 79 ms), about 40 ms in the server's signature and about 30 ms in the four X25519 operations; an Ed25519 certificate is cheaper because `tigr-ed25519` verifies faster than `tigr-p256`. Record throughput is that of the `tigr-aead` AEAD (no vector instructions or carry-less multiply in Tigr) minus about 30 percent for copies in the record layer. `list.extend` was ten times slower than a slice in DaoMai 0.2.4, so the record layer copies with loops. These speeds suit a gateway that holds a few connections and resumes them, not bulk transfer.
+Where the time went in that measurement: a P-256 handshake spent about 160 ms in the client's two ECDSA verifications (`tigr_p256` verify was 79 ms), about 40 ms in the server's signature and about 30 ms in the four X25519 operations; an Ed25519 certificate is cheaper because `tigr_ed25519` verifies faster than `tigr_p256`. Record throughput is that of the `tigr_aead` AEAD (no vector instructions or carry-less multiply in Tigr) minus about 30 percent for copies in the record layer. `list.extend` was ten times slower than a slice in DaoMai 0.2.4, so the record layer copies with loops. These speeds suit a gateway that holds a few connections and resumes them, not bulk transfer.

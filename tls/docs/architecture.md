@@ -7,7 +7,7 @@
 - **One `Connection` class for both roles**, with the two handshakes in separate files (`_client.tg`, `_server.tg`). Tigr classes are not used for dispatch: the Linux back end rejected virtual calls.
 - **Handshake messages are kept as transcript bytes**, and hashes are computed when needed. The hash is unknown until the ServerHello selects the suite, and a HelloRetryRequest replaces the first ClientHello by its hash (`message_hash`); with bytes this needs no special state.
 - **Fail closed.** No trust anchors and no pins: handshake refused. TLS 1.2 or lower: refused, with the `DOWNGRD` sentinel recognised (`illegal_parameter`). A TCP end of stream without close_notify is an error in the adapter. Every parse goes through a bounds-checked `Reader` (a list index out of range is an uncatchable trap in Tigr).
-- **Dependencies are used as their authors documented**: AEAD through `new_aead`, HKDF and HMAC through `tigr-hmac`, ECDH and ECDSA through `tigr-p256` (deterministic signing, RFC 6979, so signing needs no entropy).
+- **Dependencies are used as their authors documented**: AEAD through `new_aead`, HKDF and HMAC through `tigr_hmac`, ECDH and ECDSA through `tigr_p256` (deterministic signing, RFC 6979, so signing needs no entropy).
 - **Test hooks are explicit.** `test_client_hello`, `test_signature`, `test_extra_ee`, `test_ticket` and `scripted_entropy` exist so the RFC 8448 traces (which use an RSA certificate Tigr cannot sign) can be replayed byte for byte.
 
 The file layout is in the [module map](../MODULE_MAP.md).

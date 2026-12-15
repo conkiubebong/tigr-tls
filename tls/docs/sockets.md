@@ -1,12 +1,12 @@
 # Sockets
 
-`tls_net` runs the engine over a `tigr_net` TCP connection. It blocks and handles one connection per object. It needs `tigr-net` (and `tigr-win32` on Windows).
+`tls_net` runs the engine over a `tigr_net` TCP connection. It blocks and handles one connection per object. It needs `tigr_net` (and `tigr_win32` on Windows).
 
-On Linux, a program that imports `tigr_net` also needs the one-line `tigr_net_sys.tg` described in `tigr-net`.
+On Linux, a program that imports `tigr_net` also needs the one-line `tigr_net_sys.tg` described in `tigr_net`.
 
 ## Server and client
 
-Start the server first. It writes `server.pem`, which the client reads from the same folder, then serves one connection. Both programs take randomness and time from `tigr-win32`, so they are for Windows.
+Start the server first. It writes `server.pem`, which the client reads from the same folder, then serves one connection. Both programs take randomness and time from `tigr_win32`, so they are for Windows.
 
 ```tigr
 import fs

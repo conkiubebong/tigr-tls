@@ -39,7 +39,7 @@ The connection copies `now_ms` when it is created. Update a long-lived one with 
 
 Use a fresh seed for every connection. The server copies its configuration's seed each time `new_server` runs, so set `cfg.seed` again before each new connection.
 
-The examples in these pages take both from `tigr-win32` (`win32.random.random_bytes`, `win32.clock.unix_millis`). On Linux, read them from the operating system in your own code (`getrandom`).
+The examples in these pages take both from `tigr_win32` (`win32.random.random_bytes`, `win32.clock.unix_millis`). On Linux, read them from the operating system in your own code (`getrandom`).
 
 ## Next
 

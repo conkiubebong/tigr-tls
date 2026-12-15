@@ -7,7 +7,7 @@ With neither `roots` nor pins a client trusts the [operating system's roots](#sy
 | `ClientConfig` field | Effect |
 | --- | --- |
 | `use_system_roots` | default `True`; `False` makes a client without `roots` and pins refuse every server |
-| `roots` | list of `x509.Certificate`; when not empty, only these are trusted. The chain must lead to one of them and pass `tigr-x509`'s checks (validity, CA flags, path length, name constraints, extended key usage, host name or IP against the SANs) |
+| `roots` | list of `x509.Certificate`; when not empty, only these are trusted. The chain must lead to one of them and pass `tigr_x509`'s checks (validity, CA flags, path length, name constraints, extended key usage, host name or IP against the SANs) |
 | `pinned_certs` | list of SHA-256 hashes of certificate DER; the server's **leaf** must match one |
 | `pinned_spki` | list of SHA-256 hashes of public key info (SPKI); with `roots`, any certificate of the **verified path** may match (leaf, intermediate or trust anchor); without `roots`, only the leaf |
 | `check_hostname` | default `True`: compare the certificate with `server_name` |
@@ -59,7 +59,7 @@ Know the [limits of the system roots](limits.md#system-roots), and that there is
 | `ed25519_key(seed)` | a 32 byte seed |
 | `p256_key(scalar)` | a 32 byte big-endian scalar |
 
-These are the keys `tigr-tls` can sign with: there are no RSA or P-384 private keys. A client verifies servers that use them. `tigr-x509` can create Ed25519 certificates (`generate_local_tls_certificate`, `issue_certificate`); many clients, browsers among them, do not accept Ed25519 server certificates.
+These are the keys `tigr_tls` can sign with: there are no RSA or P-384 private keys. A client verifies servers that use them. `tigr_x509` can create Ed25519 certificates (`generate_local_tls_certificate`, `issue_certificate`); many clients, browsers among them, do not accept Ed25519 server certificates.
 
 ## Client certificates
 
@@ -71,7 +71,7 @@ The client's certificate checks happen when the server reads them, after the cli
 
 ## Example: client certificate
 
-A server that requires a client certificate, in one process (Windows, because of `tigr-win32`). Both certificates are self-signed, so each is its own trust root.
+A server that requires a client certificate, in one process (Windows, because of `tigr_win32`). Both certificates are self-signed, so each is its own trust root.
 
 ```tigr
 from tls import ClientConfig, ServerConfig, new_client, new_server, ed25519_key

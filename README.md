@@ -1,6 +1,6 @@
-# tigr-tls
+# tigr_tls
 
-TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking through `tigr-x509` against the operating system's roots, your own trust store or pinned certificates, and a blocking socket adapter over `tigr-net`. TLS 1.3 only. RSA and elliptic curve certificates of public servers are verified; there is no revocation checking. Windows x64 verified; see [platforms](tls/docs/platforms.md) and [limits](tls/docs/limits.md).
+TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking through `tigr_x509` against the operating system's roots, your own trust store or pinned certificates, and a blocking socket adapter over `tigr_net`. TLS 1.3 only. RSA and elliptic curve certificates of public servers are verified; there is no revocation checking. Windows x64 verified; see [platforms](tls/docs/platforms.md) and [limits](tls/docs/limits.md).
 
 > **Upgrading from 0.1.1 or older:** those releases let `pinned_spki` be bypassed and let a session ticket skip client authentication. Both are fixed in the source here, not yet in a release. Read [security notes](tls/docs/limits.md#security-notes).
 
@@ -9,21 +9,21 @@ TLS 1.3 (RFC 8446) for Tigr: a sans-IO client and server, certificate checking t
 `daomai install` installs one module, so install the dependencies first:
 
 ```sh
-daomai install tigr-bytesutil-0.1.5
-daomai install tigr-sha256-0.2.1
-daomai install tigr-hmac-0.1.0
-daomai install tigr-aead-0.1.0
-daomai install tigr-x25519-0.1.0
-daomai install tigr-p256-0.1.0
-daomai install tigr-ed25519-0.1.7
-daomai install tigr-asn1-0.1.0
-daomai install tigr-x509-0.1.0
-daomai install tigr-net-0.1.1      # for tls_net, and to choose the system trust store
-daomai install tigr-win32-0.1.0    # for tls_net on Windows, and for the examples
-daomai install tigr-tls
+daomai install tigr_bytesutil-0.2.0
+daomai install tigr_sha256-0.4.0
+daomai install tigr_hmac-0.2.0
+daomai install tigr_aead-0.2.0
+daomai install tigr_x25519-0.2.0
+daomai install tigr_p256-0.2.0
+daomai install tigr_ed25519-0.2.0
+daomai install tigr_asn1-0.2.0
+daomai install tigr_x509-0.2.0
+daomai install tigr_net-0.3.0      # for tls_net, and to choose the system trust store
+daomai install tigr_win32-0.2.0    # for tls_net on Windows, and for the examples
+daomai install tigr_tls
 ```
 
-The list above is for the released `tigr-tls`. The source in this repository (public web support) also needs `tigr_rsa` (import `rsa`), `tigr_p384` (import `p384`) and the matching unreleased change of `tigr-x509`. None of these is released yet, so put their checkouts on the build path with `--path`.
+The list above is for the released `tigr_tls`. The source in this repository (public web support) also needs `tigr_rsa` (import `rsa`), `tigr_p384` (import `p384`) and the matching unreleased change of `tigr_x509`. None of these is released yet, so put their checkouts on the build path with `--path`.
 
 ## Connect to a public site
 
@@ -57,7 +57,7 @@ Build natively (`daomai build --release`): under `daomai run` the cryptography i
 
 ## Quick start
 
-A client and a server in one process, with no sockets. Randomness and the clock come from `tigr-win32`, so this program is for Windows.
+A client and a server in one process, with no sockets. Randomness and the clock come from `tigr_win32`, so this program is for Windows.
 
 ```tigr
 from tls import ClientConfig, ServerConfig, new_client, new_server, ed25519_key

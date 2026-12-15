@@ -1,9 +1,9 @@
 # Module map
 
-**tigr-tls**: TLS 1.3 (RFC 8446), sans-IO client and server, plus a blocking adapter over tigr-net.
+**tigr_tls**: TLS 1.3 (RFC 8446), sans-IO client and server, plus a blocking adapter over tigr_net.
 
-- Distribution: `tigr-tls`. Imports: `tls` (the engine, no sockets) and `tls_net` (the socket adapter).
-- Dependencies: `tigr-aead`, `tigr-x25519`, `tigr-p256`, `tigr-ed25519`, `tigr-hmac`, `tigr-sha256`, `tigr_rsa`, `tigr_p384`, `tigr-x509` (which brings `tigr-asn1`, `tigr-bytesutil`), and `tigr-net` (which uses `tigr-win32` on Windows) for `tls_net` and for `tigr_net_sys`. `tigr_rsa` and `tigr_p384` are not released.
+- Distribution: `tigr_tls`. Imports: `tls` (the engine, no sockets) and `tls_net` (the socket adapter).
+- Dependencies: `tigr_aead`, `tigr_x25519`, `tigr_p256`, `tigr_ed25519`, `tigr_hmac`, `tigr_sha256`, `tigr_rsa`, `tigr_p384`, `tigr_x509` (which brings `tigr_asn1`, `tigr_bytesutil`), and `tigr_net` (which uses `tigr_win32` on Windows) for `tls_net` and for `tigr_net_sys`. `tigr_rsa` and `tigr_p384` are not released.
 
 ## Capabilities
 
@@ -39,13 +39,13 @@
 
 ## Dependencies
 
-- `tigr-aead`: `new_aead` (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305).
-- `tigr-x25519`: `x25519_public_key`, `x25519_shared`.
-- `tigr-p256`: `public_key`, `ecdh`, `ecdsa_sign`, `ecdsa_verify`, `ecdsa_verify_message`, `sig_to_der`, `sig_from_der`.
-- `tigr-ed25519`: `derive_public_key_bytes`, `sign_bytes`, `verify_bytes`.
-- `tigr-hmac`: `Hmac`, `hmac_sha256`, `hkdf_extract`, `hkdf_expand`.
-- `tigr-sha256`: `sha2.new_hasher`, `sha2.sha256`, `subtle.ct_eq_bytes`.
-- `tigr-x509`: `parse_certificate`, `verify_chain`, `verify_hostname` (needs the unreleased version that verifies RSA and ECDSA certificate signatures).
+- `tigr_aead`: `new_aead` (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305).
+- `tigr_x25519`: `x25519_public_key`, `x25519_shared`.
+- `tigr_p256`: `public_key`, `ecdh`, `ecdsa_sign`, `ecdsa_verify`, `ecdsa_verify_message`, `sig_to_der`, `sig_from_der`.
+- `tigr_ed25519`: `derive_public_key_bytes`, `sign_bytes`, `verify_bytes`.
+- `tigr_hmac`: `Hmac`, `hmac_sha256`, `hkdf_extract`, `hkdf_expand`.
+- `tigr_sha256`: `sha2.new_hasher`, `sha2.sha256`, `subtle.ct_eq_bytes`.
+- `tigr_x509`: `parse_certificate`, `verify_chain`, `verify_hostname` (needs the unreleased version that verifies RSA and ECDSA certificate signatures).
 - `tigr_rsa` (`rsa`): `verify_pss_message`.
 - `tigr_p384` (`p384`): `sig_from_der`, `ecdsa_verify_message`.
-- `tigr-net`: `dial`, `Conn` (`tls_net`), and `tigr_net_sys.SYS_NAME` (`tls`).
+- `tigr_net`: `dial`, `Conn` (`tls_net`), and `tigr_net_sys.SYS_NAME` (`tls`).

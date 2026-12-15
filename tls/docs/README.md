@@ -1,4 +1,4 @@
-# tigr-tls documentation
+# tigr_tls documentation
 
 - [Getting started](getting-started.md): the sans-IO loop, randomness and the clock.
 - [Sockets](sockets.md): a TLS server and client with `tls_net`.

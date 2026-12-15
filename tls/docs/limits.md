@@ -6,7 +6,7 @@ These follow from the code as it is now.
 
 - **Reusing a seed is still unsafe.** Everything random in a connection comes from `cfg.seed`. A server also mixes the ClientHello and `now_ms` into it, so a reused seed does not repeat its random values for a different ClientHello. A replayed ClientHello at the same `now_ms` still gets the same answer, and anyone who learns a seed can compute the keys of every connection made with it. A client mixes in nothing: the same seed gives the same client random and ephemeral key. Set a new `seed` before every `new_server`, `tls_accept` and `new_client`.
 - **No revocation checking.** Neither CRL nor OCSP is consulted: a revoked certificate that is still within its validity is accepted. `https://revoked-rsa-dv.ssl.com` connects.
-- **Unaudited verification code.** `tigr_rsa`, `tigr_p384`, `tigr-p256` and the X.509 code have not been audited.
+- **Unaudited verification code.** `tigr_rsa`, `tigr_p384`, `tigr_p256` and the X.509 code have not been audited.
 - **`insecure_skip_verify` ignores pins** as well as roots.
 - **Server name on resumption.** A server does not compare the SNI of a resumed connection with the one the ticket was issued for. Give virtual hosts that must stay apart different ticket keys.
 
@@ -28,7 +28,7 @@ Releases 0.1.0 and 0.1.1 have these faults:
 | Key exchange | X25519 and secp256r1 |
 | Server CertificateVerify | `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha256`, `_sha384`, `_sha512` (salt as long as the hash) |
 | Client CertificateVerify, and what a Tigr server signs with | `ed25519` and `ecdsa_secp256r1_sha256` |
-| Certificate signatures | Ed25519; RSA PKCS#1 v1.5 with SHA-256, 384, 512 (2048 to 4096 bit); ECDSA with P-256 (SHA-256, 384) and P-384 (SHA-256, 384, 512). Checked by `tigr-x509` |
+| Certificate signatures | Ed25519; RSA PKCS#1 v1.5 with SHA-256, 384, 512 (2048 to 4096 bit); ECDSA with P-256 (SHA-256, 384) and P-384 (SHA-256, 384, 512). Checked by `tigr_x509` |
 | Trust | the operating system's roots, your own roots, leaf or public key pins |
 | Names | SNI, certificate choice by SNI on the server, ALPN on both sides |
 | Resumption | Stateless tickets, PSK with ephemeral Diffie-Hellman (`psk_dhe_ke`) |
@@ -46,7 +46,7 @@ Handshake messages above 256 KiB are rejected. At most 1 MiB of plaintext can be
 
 ## Other limits
 
-- **Constant time.** The record and handshake logic branches on public data only. The primitives underneath have the limits documented in `tigr-aead` (AES indexes a table by secret bytes), `tigr-p256` and `tigr-x25519`. None of it was measured on hardware.
+- **Constant time.** The record and handshake logic branches on public data only. The primitives underneath have the limits documented in `tigr_aead` (AES indexes a table by secret bytes), `tigr_p256` and `tigr_x25519`. None of it was measured on hardware.
 - **Memory.** Secrets are ordinary lists and are not wiped.
 - **Blocking adapter.** `tls_net` handles one connection per object, see [many connections](sockets.md#many-connections).
 - **Speed.** Far below native libraries, see [performance](testing.md#performance).
@@ -60,4 +60,4 @@ Handshake messages above 256 KiB are rejected. At most 1 MiB of plaintext can be
 
 ## Not yet done
 
-`tigr-x509` could check at parse time that an EC public key lies on the curve (`tigr-p256.parse_public_key` does).
+`tigr_x509` could check at parse time that an EC public key lies on the curve (`tigr_p256.parse_public_key` does).

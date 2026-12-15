@@ -1,6 +1,6 @@
 # Resumption and connection control
 
-This program makes a connection, resumes it, compares exporter values and updates the keys. It runs in one process and uses `tigr-win32` (Windows).
+This program makes a connection, resumes it, compares exporter values and updates the keys. It runs in one process and uses `tigr_win32` (Windows).
 
 ```tigr
 from tls import ClientConfig, ServerConfig, Connection, Session, new_client, new_server, ed25519_key
